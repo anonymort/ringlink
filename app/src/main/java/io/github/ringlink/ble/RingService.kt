@@ -228,6 +228,10 @@ class RingService : Service() {
         held = false
         reconcileLinks()
         when (intent?.action) {
+            ACTION_RETRY -> scope.launch {
+                clients.values.forEach { it.retryNow() }
+                connectAll()
+            }
             ACTION_SYNC -> scope.launch { syncAll(force = true) }
             ACTION_BUZZ -> {
                 val key = intent.getStringExtra(EXTRA_KEY)
@@ -1260,6 +1264,7 @@ class RingService : Service() {
     }
 
     companion object {
+        const val ACTION_RETRY = "io.github.ringlink.RETRY"
         const val ACTION_SYNC = "io.github.ringlink.SYNC"
         const val ACTION_REFRESH = "io.github.ringlink.REFRESH"
         const val ACTION_BUZZ = "io.github.ringlink.BUZZ"

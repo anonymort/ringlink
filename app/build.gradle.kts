@@ -13,8 +13,8 @@ android {
         applicationId = "uk.co.mattkneale.ringlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 200
-        versionName = "0.2.0-alpha01"
+        versionCode = 201
+        versionName = "0.2.0-alpha02"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

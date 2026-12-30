@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity() {
     /** Someone has just looked: what they see should be current. */
     override fun onResume() {
         super.onResume()
+        androidx.lifecycle.ViewModelProvider(this)[MainViewModel::class.java].refresh()
         RingService.refresh(this, "app opened")
     }
 }
@@ -137,17 +138,8 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
                 }
             if (tab == 0) {
             CollectorCard(vm, service, ui) { runtimePermissions.launch(requiredPermissions()) }
-            TodayCard(vm)
-
-            SectionCard("Rings") {
-                if (ui.rings.isEmpty()) {
-                    Text("No rings yet.")
-                    Text(
-                        "Rings already paired with this phone appear below — pairing is shared " +
-                            "between apps, so there is nothing to scan for.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                } else {
+            val ready = service.rings.any { it.connected } && io.github.ringlink.data.CollectionPolicy(context).canCollect()
+            if (ui.rings.isNotEmpty()) SectionCard("Saved rings") {
                     ui.rings.forEach { ring ->
                         val live = service.rings.firstOrNull { it.address == ring.address }
                         RingRow(
@@ -163,37 +155,17 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
                             onRemove = { vm.removeRing(ring.address) },
                         )
                     }
-                    Text(service.status, style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { vm.connect() }) { Text("Connect") }
-                        Button(onClick = { vm.syncNow() }, enabled = !service.syncing) { Text("Sync now") }
-                        OutlinedButton(onClick = { vm.testBuzz() }) { Text("Buzz") }
+                    if (ready) {
+                        if (service.status != "Idle" && service.status != "Disconnected" && service.status != "Sleep protection active")
+                            Text(service.status, style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { vm.syncNow() }, enabled = !service.syncing) { Text("Sync now") }
+                            OutlinedButton(onClick = { vm.testBuzz() }, enabled = !service.syncing) { Text("Buzz") }
+                        }
                     }
-                }
-
-                Text("Add a ring", style = MaterialTheme.typography.titleSmall)
-                ui.candidates.forEach { candidate ->
-                    OutlinedButton(onClick = { vm.addRing(candidate) }, Modifier.fillMaxWidth()) {
-                        Text("${candidate.name}  (paired)")
-                    }
-                }
-                ui.discovered.forEach { found ->
-                    OutlinedButton(onClick = { vm.addDiscovered(found) }, Modifier.fillMaxWidth()) {
-                        Text("${found.name}  (${found.rssi} dBm)")
-                    }
-                }
-                if (ui.scanning) {
-                    Text("Searching… take the ring off its charger and hold it near the phone.",
-                        style = MaterialTheme.typography.bodySmall)
-                    OutlinedButton(onClick = { vm.stopScan() }, Modifier.fillMaxWidth()) { Text("Stop") }
-                } else {
-                    OutlinedButton(onClick = { vm.startScan() }, Modifier.fillMaxWidth()) {
-                        Text("Search for a new ring")
-                    }
-                }
             }
-
-            SectionCard("Measure now") {
+            TodayCard(vm)
+            if (ready) SectionCard("Measure now") {
                 val live = service.measuring
                 if (live != null) {
                     Text(
@@ -478,7 +450,13 @@ private fun RingRow(
             caseLine?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             info?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
-        OutlinedButton(onClick = onRemove) { Text("Forget") }
+        var ask by remember { mutableStateOf(false) }
+        OutlinedButton(onClick = { ask = true }) { Text("Remove") }
+        if (ask) AlertDialog(onDismissRequest = { ask = false },
+            title = { Text("Remove $title from RingLink?") },
+            text = { Text("Collection pauses. Your stored history and Android pairing stay intact.") },
+            confirmButton = { TextButton(onClick = { ask = false; onRemove() }) { Text("Remove") } },
+            dismissButton = { TextButton(onClick = { ask = false }) { Text("Cancel") } })
     }
 }
 

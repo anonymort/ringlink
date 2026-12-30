@@ -120,7 +120,9 @@ class RingBleClient(
                 if (!allowed()) return disconnect()
                 transition(LinkPhase.SUBSCRIBING)
                 requests.incrementAndGet()
-                if (status != BluetoothGatt.GATT_SUCCESS || !runCatching { subscribe(g) }.getOrDefault(false)) {
+                if (status == BluetoothGatt.GATT_SUCCESS && g.getService(SERVICE) == null) {
+                    fail("RingConn service missing. Check the selected device and scan again.")
+                } else if (status != BluetoothGatt.GATT_SUCCESS || !runCatching { subscribe(g) }.getOrDefault(false)) {
                     fail("Could not subscribe to ring updates")
                 }
             }
@@ -211,6 +213,10 @@ class RingBleClient(
         nextTry = SystemClock.elapsedRealtime() + LinkPolicy.retryMs(++failures)
         backgroundNext = true
         transition(LinkPhase.BACKOFF)
+    }
+
+    @Synchronized fun retryNow() {
+        if (Handover.retryable(phase)) disconnect()
     }
 
     @Synchronized fun checkSetup() {
@@ -384,6 +390,6 @@ class RingBleClient(
 
         /** Ring advertising names look like "RingConn Gen3-F749". */
         fun looksLikeRing(name: String?): Boolean =
-            name != null && (name.startsWith("RingConn") || name.startsWith("Ring "))
+            Handover.named(name)
     }
 }

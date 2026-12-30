@@ -59,7 +59,8 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-data class BondedRing(val name: String, val address: String)
+data class BondedRing(val name: String, val address: String, val connected: Boolean = false,
+    val recognised: Boolean = true, val bonded: Boolean = true)
 
 /** How far back the history screen looks. */
 enum class HistoryWindow(val label: String, val seconds: Long) {
@@ -83,6 +84,8 @@ data class UiState(
     val candidates: List<BondedRing> = emptyList(),
     val discovered: List<DiscoveredRing> = emptyList(),
     val scanning: Boolean = false,
+    val scanNote: String? = null,
+    val refreshId: Int = 0,
     val storedEpochs: Int = 0,
     val pendingExport: Int = 0,
     val healthConnectAvailable: Boolean = false,
@@ -332,6 +335,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val candidates = bondedRings().filterNot { c ->
                 configured.any { it.address.equals(c.address, ignoreCase = true) }
             }
+            _ui.update { it.copy(rings = configured, candidates = candidates, refreshId = it.refreshId + 1) }
             val available = exporter.isAvailable()
             // Suspends on a Health Connect call; the state is only touched after it returns, and then
             // atomically, so nothing written meanwhile by another coroutine is overwritten.
@@ -370,11 +374,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         val manager = app.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = manager?.adapter ?: return emptyList()
-        return runCatching {
-            adapter.bondedDevices
-                .filter { RingBleClient.looksLikeRing(it.name) }
-                .map { BondedRing(it.name ?: it.address, it.address) }
-        }.getOrDefault(emptyList())
+        val paired = runCatching { adapter.bondedDevices.toList() }.getOrDefault(emptyList())
+        val live = runCatching { manager.getConnectedDevices(android.bluetooth.BluetoothProfile.GATT) }
+            .getOrDefault(emptyList())
+        return (live + paired).distinctBy { it.address }.mapNotNull { device ->
+            runCatching {
+                val name = device.name
+                val alias = if (android.os.Build.VERSION.SDK_INT >= 30) runCatching { device.alias }.getOrNull() else null
+                val recognised = RingBleClient.looksLikeRing(name) || RingBleClient.looksLikeRing(alias)
+                if (!recognised && device.type == android.bluetooth.BluetoothDevice.DEVICE_TYPE_CLASSIC) return@runCatching null
+                BondedRing(name ?: alias ?: "Unnamed Bluetooth device", device.address,
+                    device in live, recognised, device in paired)
+            }.getOrNull()
+        }.sortedByDescending { it.recognised }
     }
 
     private var scanJob: kotlinx.coroutines.Job? = null
@@ -388,17 +400,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun startScan() {
         if (scanJob?.isActive == true) return
-        _ui.update { it.copy(scanning = true, discovered = emptyList()) }
+        _ui.update { it.copy(scanning = true, discovered = emptyList(), scanNote = null) }
         scanJob = viewModelScope.launch {
             val known = settings.rings.map { it.address.lowercase() }.toSet()
             withTimeoutOrNull(SCAN_MILLIS) {
-                RingScanner(getApplication()).scan().collect { list ->
+                RingScanner(getApplication()).scan { msg -> _ui.update { it.copy(scanNote = msg) } }.collect { list ->
                     _ui.update { it.copy(
-                        discovered = list.filterNot { it.address.lowercase() in known },
+                        discovered = list,
+                        scanNote = if (list.any { it.address.lowercase() in known }) "Your saved ring is nearby." else null,
                     ) }
                 }
             }
-            _ui.update { it.copy(scanning = false) }
+            _ui.update { it.copy(scanning = false, scanNote = it.scanNote ?:
+                if (it.discovered.isEmpty()) "No ring found. Stop RingConn, lift the ring out of its case and scan again." else null) }
         }
     }
 
@@ -407,24 +421,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(scanning = false) }
     }
 
-    /** Adopt a discovered ring: storing it makes the service connect, which performs the bonding. */
-    fun addDiscovered(ring: DiscoveredRing) {
-        CollectionPolicy(getApplication()).allow(false)
-        RingService.applyPolicy(getApplication())
-        io.github.ringlink.bridge.Scopes.revoke(getApplication())
-        settings.addRing(Ring(ring.address, ring.name))
-        stopScan()
-        refresh()
-        RingService.start(getApplication())
-    }
-
     fun addRing(ring: BondedRing) {
+        stopScan()
+        if (settings.rings.any { it.address == ring.address }) return
         CollectionPolicy(getApplication()).allow(false)
         RingService.applyPolicy(getApplication())
         io.github.ringlink.bridge.Scopes.revoke(getApplication())
         settings.addRing(Ring(ring.address, ring.name))
+        _ui.update { it.copy(discovered = emptyList(), scanNote = null) }
         refresh()
-        RingService.start(getApplication())
     }
 
     fun removeRing(address: String) {
@@ -545,7 +550,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(exportToHealthConnect = on) }
     }
 
-    fun connect() = RingService.start(getApplication())
+    fun connect() = RingService.start(getApplication(), RingService.ACTION_RETRY)
     fun syncNow() = RingService.start(getApplication(), RingService.ACTION_SYNC)
     fun testBuzz() = RingService.start(getApplication(), RingService.ACTION_BUZZ)
 

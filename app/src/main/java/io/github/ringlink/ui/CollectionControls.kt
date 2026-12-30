@@ -18,6 +18,8 @@ import androidx.compose.ui.unit.dp
 import io.github.ringlink.BuildConfig
 import io.github.ringlink.backup.RecoveryKey
 import io.github.ringlink.ble.RingService
+import io.github.ringlink.ble.Handover
+import io.github.ringlink.ble.LinkPhase
 import io.github.ringlink.data.CollectionPolicy
 import io.github.ringlink.data.Settings
 import kotlinx.coroutines.*
@@ -38,31 +40,111 @@ internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiSt
     fun changed() { tick++; RingService.applyPolicy(c); vm.refresh() }
     val window = remember(tick, ui.rings) { policy.protectedTime() }
     val bt = Build.VERSION.SDK_INT < 31 || c.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-    val hold = window.active(ZonedDateTime.now())
+    val scan = Build.VERSION.SDK_INT < 31 || c.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+    val powered = bt && runCatching { c.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled == true }.getOrDefault(false)
+    val now = ZonedDateTime.now()
     val active = policy.canConnect()
+    val temporary = policy.setupRemaining() > 0
+    val hold = !window.permits(now, temporary)
+    val selected = ui.rings.isNotEmpty()
+    val live = state.rings.filter { r -> ui.rings.any { it.address == r.address } }
+    val ready = active && live.any { it.connected }
+    val phase = live.firstOrNull { !it.connected }?.phase ?: LinkPhase.DISCONNECTED
+    val busy = phase in listOf(LinkPhase.CONNECTING, LinkPhase.DISCOVERING, LinkPhase.SUBSCRIBING)
+    val official = "com.gdjztech.ringconn"
+    val conflict = remember(ui.refreshId, tick) {
+        Build.VERSION.SDK_INT >= 31 && c.packageManager.checkPermission(Manifest.permission.BLUETOOTH_CONNECT, official) == PackageManager.PERMISSION_GRANTED
+    }
+    var more by remember(ui.rings) { mutableStateOf(false) }
+    var other by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf("") }
+    LaunchedEffect(conflict, ready, busy) { notice = "" }
+    var review by remember { mutableStateOf(emptyList<String>()) }
+    val devices = ui.rings.map { it.address }
+    fun open(intent: Intent) {
+        runCatching { c.startActivity(intent) }.onFailure { notice = "Open Settings → Apps on your phone." }
+    }
+    fun details(pkg: String) = open(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg")))
     val title = when {
-        !bt -> "Set up Bluetooth"
-        !active -> "Collection paused"
-        hold -> "Sleep protection"
+        !bt -> "Allow Nearby devices"
+        !powered -> "Bluetooth is off"
+        !selected -> "Choose your ring"
+        conflict && !ready -> "Release the ring from RingConn"
+        hold -> "Sleep protection is on"
+        !active -> "Ready to connect"
         state.syncing -> "Saving history"
-        else -> "Standalone collection"
+        ready -> "Connected to RingLink"
+        else -> Handover.label(phase)
     }
     SectionCard(title) {
-        if (!active) {
-            Text("Sync in RingConn first. Keep your pairing. In Settings → Apps → RingConn, deny Nearby devices and force stop the app before starting here.")
-            if (ui.rings.isEmpty()) Text("Select your paired ring below. Adding it does not start collection.")
+        if (!bt) {
+            Text("Allow Nearby devices so RingLink can see paired rings. Notifications are optional.")
+            Button(onClick = grant) { Text("Allow Nearby devices") }
+            TextButton(onClick = { details(c.packageName) }) { Text("Open RingLink permissions") }
+        } else if (!powered) {
+            Button(onClick = { open(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)) }) { Text("Open Bluetooth settings") }
+        } else {
+            if (selected) Text(ui.rings.joinToString { it.name })
+            if (!selected || more) {
+                Text("Select your existing ring first. This saves it here without reading history or changing the pairing.")
+                val available = ui.candidates + ui.discovered.filter { it.address !in devices }.map { BondedRing(it.name, it.address, bonded = false) }
+                available.filter { it.recognised || other }.distinctBy { it.address }.forEach { ring ->
+                    val origin = when {
+                        ring.connected -> "Connected to phone"
+                        ring.bonded -> "Paired"
+                        else -> "Nearby"
+                    }
+                    OutlinedButton(onClick = { vm.addRing(ring) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("${ring.name} · $origin · ${ring.address.takeLast(5)}")
+                    }
+                }
+                if (ui.candidates.any { !it.recognised }) {
+                    TextButton(onClick = { other = !other }) { Text(if (other) "Hide other devices" else "My ring was renamed") }
+                    if (other) Text("Only choose a device you recognise as your RingConn.")
+                }
+                if (!scan) Button(onClick = grant) { Text("Allow scanning") }
+                else if (ui.scanning) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    TextButton(onClick = vm::stopScan) { Text("Stop searching") }
+                } else OutlinedButton(onClick = vm::startScan) { Text("Scan for my ring") }
+                ui.scanNote?.let { Text(it) }
+            }
+            if (conflict || (!ready && (!active || phase == LinkPhase.BACKOFF || phase == LinkPhase.RECONNECTING))) {
+                Text(if (conflict) "RingConn still has Nearby devices access. Finish syncing there, then open its settings, deny Nearby devices under Permissions and tap Force stop. Keep it paired." else "If RingConn was using your ring, finish syncing there, deny it Nearby devices and force stop it. Keep the pairing.")
+                OutlinedButton(onClick = { details(official) }) { Text("Open RingConn settings") }
+            }
+            if (conflict && active) Text("Pause RingLink before returning to the official app.")
+            if (selected && !conflict) {
+                if (hold && !window.permits(now, true)) {
+                    Text(if (window.manual) "Turn off the manual hold below to connect." else "An imported shift protects this time. Remove the hold in Settings or wait until it ends.")
+                } else if (!active || hold) {
+                    if (hold) Text("The normal schedule is blocking Bluetooth. You can connect for 10 minutes without changing your schedule.")
+                    Button(onClick = { review = devices; dialog = true }) {
+                        Text(if (hold) "Connect for 10 minutes" else "Connect my ring")
+                    }
+                } else if (live.count { it.connected } < devices.size) {
+                    live.filterNot { it.connected }.forEach { r -> r.recovery?.let { Text(it) } }
+                    if (busy) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text("Keep the ring close and off charge. Allow up to 50 seconds.")
+                    } else {
+                        Text("Lift the ring out of its case and hold it near the phone. A retry starts a fresh Bluetooth connection.")
+                        Button(onClick = { vm.stopScan(); vm.connect(); notice = "Connection requested. If nothing changes, check Bluetooth and RingConn access." }) { Text("Retry connection now") }
+                    }
+                }
+                if (temporary) {
+                    Text("Temporary connection · ${(policy.setupRemaining()+59999)/60000} min remaining")
+                    TextButton(onClick = { policy.setup(false); changed() }) { Text("Resume sleep protection now") }
+                }
+            }
+            if (selected) TextButton(onClick = { more = !more }) { Text(if (more) "Hide device list" else "Choose another ring") }
+            if (!ready && !busy && notice.isNotEmpty()) Text(notice)
+            TextButton(onClick = { vm.refresh(); tick++; notice = "Bluetooth status refreshed" }) { Text("Check again") }
         }
-        if (!bt || ui.rings.isEmpty()) Button(onClick = grant) { Text("Grant nearby devices and alerts") }
-        if (active) {
-            Button(onClick = { policy.allow(false); changed() }) { Text("Pause and disconnect") }
-            if (!hold && RingService.instance == null) Text("Service stopped. Tap Connect to resume.")
-        } else if (bt && ui.rings.isNotEmpty()) {
-            Button(onClick = { dialog = true }) { Text("Review and start") }
-        }
-        if (hold) Text("History, measurements and alerts are on hold. Cached readings may be old.")
+        if (active) OutlinedButton(onClick = { policy.allow(false); changed() }) { Text("Pause and disconnect") }
         val next = window.nextChange(ZonedDateTime.now())
         Text(if (window.manual) "Manual hold until released" else
-            next?.let { (if (hold) "Protection ends " else "Protection starts ") +
+            next?.let { (if (window.active(now)) "Protection ends " else "Protection starts ") +
                 it.format(DateTimeFormatter.ofPattern("EEE HH:mm z")) } ?: "No automatic hold")
         ToggleRow("Manual sleep hold", window.manual) { policy.manual(it); changed() }
         TextButton(onClick = { edit = !edit }) { Text("Sleep schedule and battery") }
@@ -82,10 +164,17 @@ internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiSt
             Text("Notifications alone are disabled until this firmware is proven to preserve the official history.")
         }
     }
-    if (dialog) AlertDialog(onDismissRequest = { dialog = false },
+    LaunchedEffect(devices, bt, powered, conflict, hold) { dialog = false }
+    if (dialog && review == devices && bt && powered && !conflict && window.permits(now,true)) AlertDialog(onDismissRequest = { dialog = false },
         title = { Text("Use RingLink as your only collector?") },
-        text = { Text("Starting can immediately remove history from the ring. The official app may miss it permanently. Confirm that you have finished the official sync, stopped RingConn and selected the intended rings. This experimental build needs a daytime test first.") },
-        confirmButton = { TextButton(onClick = { dialog = false; policy.allow(true); changed() }) { Text("Start standalone") } },
+        text = { Text("Connecting to ${ui.rings.joinToString { it.name }} can immediately remove history from the ring. The official app may miss it permanently. Confirm that you have finished the official sync, stopped RingConn and selected the intended rings. Only use expendable data. ${if (hold) "The scheduled hold resumes after 10 minutes. Standalone collection resumes when the hold ends unless you pause." else ""}") },
+        confirmButton = { TextButton(onClick = { dialog = false
+            vm.stopScan()
+            if (settings.rings.map { it.address } == review) {
+                policy.allow(true)
+                if (hold) policy.setup(true)
+                changed()
+            } }) { Text(if (hold) "Start 10 minutes" else "Start standalone") } },
         dismissButton = { TextButton(onClick = { dialog = false }) { Text("Cancel") } })
 }
 

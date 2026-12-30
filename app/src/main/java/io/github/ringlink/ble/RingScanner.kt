@@ -24,11 +24,11 @@ data class DiscoveredRing(val address: String, val name: String, val rssi: Int)
 @SuppressLint("MissingPermission")
 class RingScanner(private val context: Context) {
 
-    fun scan(): Flow<List<DiscoveredRing>> = callbackFlow {
+    fun scan(onProblem: (String) -> Unit): Flow<List<DiscoveredRing>> = callbackFlow {
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val scanner = manager?.adapter?.bluetoothLeScanner
         if (scanner == null) {
-            L.w("cannot scan: Bluetooth unavailable")
+            onProblem("Turn on Bluetooth, then try again.")
             close()
             return@callbackFlow
         }
@@ -36,15 +36,16 @@ class RingScanner(private val context: Context) {
         val found = LinkedHashMap<String, DiscoveredRing>()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val name = result.device?.name ?: result.scanRecord?.deviceName ?: return
-                if (!RingBleClient.looksLikeRing(name)) return
+                val record = result.scanRecord
+                val name = Handover.advertised(runCatching { result.device.name }.getOrNull(),
+                    record?.deviceName, record?.serviceUuids?.any { it.uuid == RingBleClient.SERVICE } == true) ?: return
                 val ring = DiscoveredRing(result.device.address, name, result.rssi)
-                if (found.put(ring.address, ring) == null) L.i("found ring $name (${ring.address})")
+                found[ring.address] = ring
                 trySend(found.values.toList())
             }
 
             override fun onScanFailed(errorCode: Int) {
-                L.e("scan failed: $errorCode")
+                onProblem("Bluetooth scan failed ($errorCode). Wait 30 seconds before trying again.")
                 close()
             }
         }
@@ -53,7 +54,7 @@ class RingScanner(private val context: Context) {
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
         runCatching { scanner.startScan(emptyList(), settings, callback) }
-            .onFailure { L.e("could not start scan", it); close() }
+            .onFailure { onProblem("Check Nearby devices permission and Bluetooth, then retry."); close() }
 
         awaitClose { runCatching { scanner.stopScan(callback) } }
     }

@@ -43,6 +43,7 @@
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
 
     <queries>
+        <package android:name="com.gdjztech.ringconn" />
         <package android:name="com.google.android.apps.healthdata" />
     </queries>
 

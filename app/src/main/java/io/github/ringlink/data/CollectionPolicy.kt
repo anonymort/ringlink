@@ -16,6 +16,9 @@ data class ProtectedTime(
             (if (from <= to) hour in from until to else hour >= from || hour < to)
     }
 
+    fun permits(at: ZonedDateTime, setup: Boolean): Boolean =
+        !active(at) || (setup && !manual && shifts.none { at.toInstant().toEpochMilli() in it.first until it.second })
+
     fun nextChange(now: ZonedDateTime): ZonedDateTime? {
         if (manual) return null
         val candidates = (0L..3L).flatMap { day ->
@@ -37,13 +40,22 @@ class CollectionPolicy(context: Context) {
         val rings = addresses()
         return rings.isNotEmpty() && p.getStringSet("allowed", emptySet()) == rings
     }
+    companion object {
+        // Never persist a sleep exception across process death or reboot.
+        @Volatile private var setupUntil = 0L
+    }
+    fun setupRemaining() = (setupUntil - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0)
+    fun setup(enabled: Boolean) {
+        setupUntil = if (enabled && canConnect()) android.os.SystemClock.elapsedRealtime() + 600_000 else 0L
+    }
     fun allow(on: Boolean) {
+        setup(false)
         check(p.edit().putStringSet("allowed", if (on) addresses() else emptySet()).commit())
     }
     fun protectedTime() = ProtectedTime(settings.quietFromHour, settings.quietToHour,
         p.getBoolean("hold", false), shifts())
-    fun canCollect() = canConnect() && !protectedTime().active(ZonedDateTime.now())
-    fun manual(on: Boolean) { p.edit().putBoolean("hold", on).apply() }
+    fun canCollect() = canConnect() && protectedTime().permits(ZonedDateTime.now(), setupRemaining() > 0)
+    fun manual(on: Boolean) { setup(false); p.edit().putBoolean("hold", on).apply() }
     fun shifts() = p.getStringSet("windows", emptySet()).orEmpty().mapNotNull { s ->
         val a = s.substringBefore(':').toLongOrNull() ?: return@mapNotNull null
         val b = s.substringAfter(':').toLongOrNull() ?: return@mapNotNull null
