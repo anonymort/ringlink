@@ -4,41 +4,33 @@ import android.content.Context
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import io.github.ringlink.L
-import io.github.ringlink.data.Settings
+import io.github.ringlink.data.CollectionPolicy
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
-/**
- * Periodic background sync.
- *
- * The heavy lifting stays in [RingService], which owns the Bluetooth link; this worker only nudges
- * it. That split matters on Android 12+, where a background component may not start a foreground
- * service — so if the service is not running the worker asks to be retried rather than forcing it.
- *
- * The sync is requested un-forced, so the service's own guards still apply: it skips quiet hours
- * (draining mid-night would shred the backlog the ring is still accumulating) and skips syncing
- * again too soon.
- */
+/** A safety check. The running service handles the chosen cadence and sleep boundaries.
+ * Never restart a foreground service from periodic work or retry indefinitely on a paused app. */
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        val settings = Settings(applicationContext)
-        if (settings.rings.isEmpty()) return Result.success()
-
+        if (!CollectionPolicy(applicationContext).canCollect()) return Result.success()
         val service = RingService.instance
         if (service == null) {
-            L.d("periodic sync: service not running, retrying later")
-            return Result.retry()
+            RecoveryNotice.show(applicationContext)
+            return Result.success()
         }
         return try {
             service.syncAll(force = false)
             Result.success()
-        } catch (t: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Exception) {
             L.e("periodic sync failed", t)
-            Result.retry()
+            if (runAttemptCount < 3) Result.retry() else Result.failure()
         }
     }
 
@@ -46,7 +38,13 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         private const val NAME = "ringlink-periodic-sync"
 
         fun schedule(context: Context) {
-            val request = PeriodicWorkRequestBuilder<SyncWorker>(6, TimeUnit.HOURS)
+            val policy = CollectionPolicy(context)
+            val manager = WorkManager.getInstance(context)
+            if (!policy.canConnect()) {
+                manager.cancelUniqueWork(NAME)
+                return
+            }
+            val request = PeriodicWorkRequest.Builder(SyncWorker::class.java, policy.intervalMs(), TimeUnit.MILLISECONDS)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiresBatteryNotLow(true)
@@ -54,9 +52,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 )
                 .setInitialDelay(30, TimeUnit.MINUTES)
                 .build()
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            manager.enqueueUniquePeriodicWork(
                 NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request,
             )
         }

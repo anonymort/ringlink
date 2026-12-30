@@ -10,28 +10,32 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "io.github.ringlink"
+        applicationId = "uk.co.mattkneale.ringlink"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 200
+        versionName = "0.2.0-alpha01"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val signingPath = providers.environmentVariable("RINGLINK_KEYSTORE").orNull
+    val secret = providers.environmentVariable("RINGLINK_PASSWORD").orNull
     signingConfigs {
-        // Non-secret convenience key so release APKs update in place. Fork -> make your own.
-        create("release") {
-            storeFile = file("release.keystore")
-            storePassword = "ringlink"
+        create("personal") {
+            storeFile = file(signingPath ?: "no-release-key-configured")
+            storePassword = secret
             keyAlias = "ringlink"
-            keyPassword = "ringlink"
+            keyPassword = secret
         }
     }
 
     buildTypes {
+        debug { applicationIdSuffix = ".debug" }
         release {
-            isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            vcsInfo.include = false // The release page records the exact source and APK SHA-256.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("personal")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -62,7 +66,6 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // Local storage — the ring's history is destructive-read, so it must land here durably.
@@ -76,6 +79,8 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
     testImplementation("junit:junit:4.13.2")
     // The real org.json on the test classpath, so backup encoding is tested against the same
     // library Android ships rather than against android.jar's empty stubs.

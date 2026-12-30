@@ -106,18 +106,19 @@ class BackupFolder(private val context: Context, private val tree: Uri) {
         try {
             sweepPartials()
             val finalName = BackupRotation.nameFor(now)
-            // An untyped stream, so the provider keeps the name exactly: given "application/zip", a
+            // An untyped stream, so the provider keeps the name exactly: given "application/octet-stream", a
             // local folder appends ".zip" to "….zip.partial", and the sweep below could miss it.
             val partial = DocumentsContract.createDocument(resolver, root, "application/octet-stream", BackupRotation.partialName(now))
                 ?: throw BackupException("Could not create a file in the backup folder.")
             try {
                 copyInto(staged.file, partial)
+                if (hashOf(partial) != staged.file.inputStream().use(::sha256)) throw BackupException("Backup verification failed.")
                 val renamed = runCatching { DocumentsContract.renameDocument(resolver, partial, finalName) }.getOrNull()
                 if (renamed == null) {
                     // Some providers cannot rename. Write the final name directly instead, then read
                     // it back: without a rename there is no partial name to hide behind, so the copy
                     // is only trusted once it is known to match.
-                    val direct = DocumentsContract.createDocument(resolver, root, "application/zip", finalName)
+                    val direct = DocumentsContract.createDocument(resolver, root, "application/octet-stream", finalName)
                         ?: throw BackupException("Could not create the backup file.")
                     try {
                         copyInto(staged.file, direct)
@@ -195,7 +196,20 @@ suspend fun stagedBackup(context: Context, now: Long): StagedBackup {
         val manifest = file.outputStream().use { BackupWriter(AppBackupSource(context)).write(it, now) }
         val problems = BackupFile.fromFile(file).use { it.problems() }
         if (problems.isNotEmpty()) throw BackupException("The backup failed its own check: ${problems.joinToString(" ")}")
-        return StagedBackup(file, manifest)
+        val encrypted = java.io.File(dir, "backup-$now.rlb")
+        val password = RecoveryKey.read(context)
+        try {
+            file.inputStream().use { input ->
+                encrypted.outputStream().use { SecureArchive.transfer(input, it, password, true) }
+            }
+            return StagedBackup(encrypted, manifest)
+        } catch (t: Throwable) {
+            encrypted.delete()
+            throw t
+        } finally {
+            password.fill('\u0000')
+            file.delete()
+        }
     } catch (t: Throwable) {
         file.delete()
         throw t

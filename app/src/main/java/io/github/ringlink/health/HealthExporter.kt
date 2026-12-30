@@ -1,273 +1,309 @@
 package io.github.ringlink.health
 
 import android.content.Context
-import androidx.health.connect.client.records.Record
-import io.github.ringlink.L
-import io.github.ringlink.data.DeviceStateEntity
-import io.github.ringlink.data.QuarterSteps
+import androidx.work.BackoffPolicy
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
 import io.github.ringlink.data.RingDatabase
-import io.github.ringlink.data.StepQuarters
-import io.github.ringlink.data.StepStore
-import io.github.ringlink.data.EpochEntity
 import io.github.ringlink.data.RingRepository
 import io.github.ringlink.data.Settings
+import io.github.ringlink.data.StepStore
 import io.github.ringlink.protocol.Descriptor
 import io.github.ringlink.protocol.RingClock
 import kotlinx.coroutines.CancellationException
-import java.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 /**
- * Moves stored ring data into Health Connect and marks it exported.
- *
- * Export is deliberately decoupled from the sync: the ring's history is a destructive read, so it
- * must land in local storage first and reach Health Connect afterwards. If Health Connect is
- * unavailable or permissions are revoked, the data is still safe locally and will be exported later.
+ * Export is strictly downstream from Room. Each metric has its own consent, watermark and
+ * per-source write receipts. A denied permission never consumes another metric's queued rows.
  */
 class HealthExporter(
     context: Context,
     private val repo: RingRepository,
     private val settings: Settings,
 ) {
+    private val app = context.applicationContext
+    private val prefs = app.getSharedPreferences("health-export", Context.MODE_PRIVATE)
+    private val writer = HealthConnectWriter(app)
+    private val dao = RingDatabase.get(app).dao()
+    private val steps = StepStore(dao, settings)
+    private val ledger = HealthLedger.get(app)
 
-    private val writer = HealthConnectWriter(context)
-    private val steps = StepStore(RingDatabase.get(context).dao(), settings)
+    internal val plan: ExportPlan
+        get() = ExportPlan(
+            Metric.values().filterTo(mutableSetOf()) { it.name in prefs.getStringSet("selected", emptySet()).orEmpty() },
+            prefs.getLong("since", Long.MAX_VALUE),
+            prefs.getBoolean("overnight", false),
+        )
 
-    val permissions: Set<String> get() = writer.permissions
-    fun isAvailable(): Boolean = writer.isAvailable()
-    suspend fun hasPermissions(): Boolean = writer.isAvailable() && writer.hasAllPermissions()
+    fun isAvailable() = writer.isAvailable()
+    internal fun temperatureAvailable() = writer.skinTemperatureSupported()
+    internal fun supported(p: ExportPlan) = p.supported(temperatureAvailable(), settings.estimateSleep)
+    internal fun permission(m: Metric) = writer.permission(m)
+    val permissions: Set<String> get() = supported(plan).mapTo(mutableSetOf()) { permission(it) }
+    internal suspend fun granted(): Set<String> = if (isAvailable()) writer.grantedPermissions() else emptySet()
+    suspend fun hasPermissions(): Boolean {
+        val requested = permissions
+        return requested.isNotEmpty() && granted().any { it in requested }
+    }
+    internal fun status(m: Metric) = prefs.getString("status-${m.name}", null)
+    private fun clock() = RingClock(settings.epochAnchor, settings.epochCalibrated)
 
-    /**
-     * Re-send everything, overwriting what is already in Health Connect.
-     *
-     * Records keep their raw ring counters, so if the clock anchor was corrected the rewrite lands
-     * at the corrected times; the rising client-record version makes Health Connect accept the
-     * replacement rather than ignore it as a duplicate.
-     */
-    suspend fun reExportAll(clock: RingClock): Int {
-        if (!hasPermissions()) return 0
-        repo.resetExports()
-        var total = 0
-        while (true) {
-            val n = exportBatch(clock)
-            if (n == 0) break
-            total += n
+    /** Called only after the user has seen the time range, counts and origin and opted in. */
+    internal fun applyPlan(p: ExportPlan) {
+        val edit = prefs.edit().putStringSet("selected", p.metrics.mapTo(mutableSetOf()) { it.name })
+            .putLong("since", p.since).putBoolean("overnight", p.overnight)
+            .putLong("revision", System.currentTimeMillis())
+        for (m in Metric.values()) {
+            edit.remove("through-${m.name}")
+            edit.remove("status-${m.name}")
         }
-        return total
+        edit.apply()
     }
 
-    /**
-     * Export everything waiting, not just one batch.
-     *
-     * Batching bounds memory, but stopping after a single batch meant a backlog drained at 500 rows
-     * per sync — after an outage that is days of catching up. This keeps going until nothing is
-     * pending, with a ceiling so a row that somehow never gets marked cannot spin forever.
-     */
-    suspend fun exportAllPending(clock: RingClock): Int {
-        var total = 0
-        repeat(MAX_BATCHES) {
-            val n = exportBatch(clock)
-            if (n == 0) return total
-            total += n
-        }
-        return total
+    internal fun observe(refresh: () -> Unit): () -> Unit {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> refresh() }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
-    /** Returns how many source rows were exported. */
-    suspend fun exportBatch(clock: RingClock): Int {
-        if (!settings.exportToHealthConnect) return 0
-        if (!hasPermissions()) return 0
+    internal fun retry() = HealthWorker.schedule(app)
 
-        val epochs = repo.unexportedEpochs(BATCH)
-        val states = repo.unexportedDeviceStates(BATCH)
-        val sport = repo.unexportedSport(BATCH)
-        if (epochs.isEmpty() && states.isEmpty() && sport.isEmpty()) return 0
+    internal data class Selection(
+        val records: List<Output>,
+        val missing: Int = 0,
+        val coverage: Map<String, List<Long>> = emptyMap(),
+    )
 
-        val records = ArrayList<Record>()
-        records += writer.mapEpochs(epochs, clock)
-        records += writer.mapSport(sport, clock)
-
-        if (records.isNotEmpty()) writer.insert(records)
-
-        // Only mark exported once the insert has returned — a failure leaves the rows pending.
-        repo.markExported(epochs = epochs, sport = sport, states = states)
-        return epochs.size + states.size + sport.size
-    }
-
-    /**
-     * Skin temperature, one record per ring per finished hour.
-     *
-     * Recomputed over a window, like steps, because an hour's record needs all of that hour's
-     * readings; built from whatever rows happened to be waiting, an hour split across two exports
-     * would be written twice under different ids.
-     *
-     * Only readings from a ring that looks worn are sent. A ring on a table reads the room — 25 °C
-     * is a fine room and a dangerous finger — and filed as skin temperature it is simply wrong.
-     */
-    suspend fun exportTemperature(windowMillis: Long? = STEPS_WINDOW_MS): Int {
-        if (!settings.exportToHealthConnect || !hasPermissions() || !writer.skinTemperatureSupported()) return 0
-        val now = System.currentTimeMillis()
-        // From an hour boundary. Starting mid-hour, the oldest hour was rebuilt from only the
-        // readings after the window start and, under the same id, replaced the complete record
-        // written earlier — on every sync.
-        val since = if (windowMillis == null) 0L else Math.floorDiv(now - windowMillis, HOUR_MS) * HOUR_MS
-        var written = 0
-        for (ringId in repo.deviceStateRings()) {
-            val worn = repo.deviceStatesSince(ringId, since)
-                .filter { !it.onCharger && it.skinTempA >= Descriptor.WORN_SKIN_TEMP_C && it.skinTempA <= MAX_SKIN_TEMP }
-            val records = worn.groupBy { Math.floorDiv(it.recordedAt, HOUR_MS) * HOUR_MS }
-                .filterKeys { hour -> hour + HOUR_MS <= now }
-                .mapNotNull { (hour, rows) -> writer.mapSkinTemperatureHour(ringId, hour, rows) }
-            if (records.isEmpty()) continue
-            records.chunked(BATCH).forEach { writer.insert(it) }
-            written += records.size
-        }
-        return written
-    }
-
-    /**
-     * Gated exactly like [exportTemperature]: deleting what cannot then be rewritten — export
-     * switched off, or the feature unavailable — would just erase the history from Health Connect.
-     */
-    suspend fun deleteExportedSkinTemperature(): Boolean = runCatching {
-        if (!settings.exportToHealthConnect || !hasPermissions() || !writer.skinTemperatureSupported()) return false
-        localSpan()?.let { (from, to) -> writer.deleteSkinTemperature(from, to) }
-        true
-    }.getOrDefault(false)
-
-    /**
-     * The span the readings here cover — all a rewrite can put back.
-     *
-     * Health Connect keeps an app's records through a reinstall or cleared storage, so deleting
-     * "everything this app wrote" would take months of history that the readings here, a few days'
-     * worth on a new install, could never replace. Null when there are no readings at all.
-     */
-    private suspend fun localSpan(): Pair<Instant, Instant>? {
-        val oldest = steps.oldestReading() ?: return null
-        return Instant.ofEpochMilli(StepQuarters.floor(oldest)) to Instant.now().plusSeconds(86_400)
-    }
-
-    /**
-     * Write an estimate of when the wearer slept.
-     *
-     * Run over a window rather than the export batch, because deciding whether a given minute was
-     * sleep needs the surrounding day for context. Sessions carry a deterministic id, so re-running
-     * refines an estimate in place instead of stacking duplicates.
-     */
-    suspend fun exportSleep(clock: RingClock, windowSeconds: Long? = SLEEP_WINDOW_SECONDS): Int {
-        if (!settings.estimateSleep || !settings.exportToHealthConnect || !hasPermissions()) return 0
-        // A null window means all of history — what a re-export needs, having just deleted every
-        // session it wrote. Rewriting only the last week would have lost every older night.
-        val since = if (windowSeconds == null) {
-            0L
-        } else {
-            clock.cursorForNow(System.currentTimeMillis() / 1000) - windowSeconds
-        }
-        var written = 0
-        for (ringId in repo.knownRings()) {
-            val epochs = repo.epochsForRingSince(ringId, since)
-            val periods = SleepDetector.detect(
-                epochs.map { SleepInput(it.counter, it.heartRate, it.motionSum) },
-            )
-            if (periods.isEmpty()) continue
-            val records = periods.map {
-                writer.sleepSession(ringId, it.startCounter, it.endCounter, clock)
+    private suspend fun outputs(
+        m: Metric,
+        p: ExportPlan,
+        until: Long,
+        clock: RingClock,
+    ): Selection {
+        val from = p.since
+        val items = mutableListOf<Output>()
+        var missing = 0
+        var coverage: Map<String, List<Long>> = emptyMap()
+        when (m) {
+            Metric.STEPS -> {
+                // The sport channel's cadence is unknown. Never stack it with the same walk
+                // reconstructed from phone-timed quarters. Raw sport samples remain in SQLite.
+                steps.refresh()
+                for (q in steps.quarters(from, until)) {
+                    if (!q.worn || q.steps !in 1..65535) continue
+                    items += Output(m, q.ringId, q.startMillis, q.startMillis, q.startMillis + HOUR / 4, q.steps.toDouble())
+                }
             }
-            writer.insert(records)
-            written += records.size
+            Metric.TEMPERATURE -> {
+                for (ring in dao.readingRings()) {
+                    val hours = dao.stepReadings(ring, from, until)
+                        .filter { !it.onCharger && it.skinTempA in Descriptor.WORN_SKIN_TEMP_C..42.0 }
+                        .groupBy { Math.floorDiv(it.recordedAt, HOUR) * HOUR }
+                    for ((start, rows) in hours) {
+                        if (start < from || start + HOUR > until) continue
+                        val median = rows.map { it.skinTempA }.sorted()[rows.size / 2]
+                        items += Output(m, ring, start, start, start + HOUR, median,
+                            rows.map { it.recordedAt to it.skinTempA - median })
+                    }
+                }
+            }
+            Metric.SLEEP -> {
+                val rows = repo.epochsBetween(
+                    clock.recordCounterForNow((from - DAY) / 1000),
+                    clock.recordCounterForNow(until / 1000),
+                ).groupBy { it.ringId }
+                coverage = rows.mapValues { (_, epochs) -> epochs.map { clock.toEpochMillis(it.counter) } }
+                for ((ring, epochs) in rows) {
+                    val detected = SleepDetector.detect(epochs.map { SleepInput(it.counter, it.heartRate, it.motionSum) })
+                    for (period in detected) {
+                        val start = clock.toEpochMillis(period.startCounter)
+                        val end = clock.toEpochMillis(period.endCounter)
+                        // A final waking period is required. Never publish an open or fragmented night.
+                        if (start < from || end - start > DAY ||
+                            !covered(coverage.getValue(ring), start - HOUR / 2, end + HOUR / 2)
+                        ) continue
+                        items += Output(m, ring, period.startCounter, start, end)
+                    }
+                }
+            }
+            else -> {
+                val rows = repo.epochsBetween(
+                    clock.recordCounterForNow(from / 1000), clock.recordCounterForNow(until / 1000),
+                )
+                for (row in rows) {
+                    if (!p.includes(m, clock.toEpochMillis(row.counter))) continue
+                    val output = epochOutput(row, m, clock)
+                    if (output == null) missing++ else items += output
+                }
+            }
         }
-        return written
+        val eligible = items.filter { it.eligible(p, until) }
+        if (m != Metric.SLEEP) return Selection(eligible, missing)
+        val known = ledger.receipts(m, from, until).values
+        val safe = eligible.filter { safeReplacement(it, known, coverage, from, until) }
+        return Selection(safe, eligible.size - safe.size, coverage)
     }
 
-    /**
-     * Steps for every ring, one record per completed quarter-hour.
-     *
-     * Recomputed over a window rather than from rows waiting to be exported, because a quarter's
-     * count is a property of all its readings together. Only finished quarters are written; the
-     * current one is still counting.
-     */
-    suspend fun exportSteps(windowMillis: Long? = STEPS_WINDOW_MS): Int {
-        if (!settings.exportToHealthConnect || !hasPermissions()) return 0
+    private suspend fun verified(clock: RingClock) =
+        clock.isCalibrated() && repo.timelinesVerified(clock.epoch())
+
+    internal suspend fun preview(p: ExportPlan, until: Long): String = withContext(Dispatchers.IO) {
+        val clock = clock()
+        if (!verified(clock)) return@withContext "Waiting for verified ring time. Nothing will be written yet."
+        val lines = mutableListOf<String>()
+        for (m in supported(p)) {
+            val selected = outputs(m, p, until, clock)
+            val count = selected.records.size
+            val gap = if (selected.missing > 0) " (${selected.missing} unavailable)" else ""
+            lines += "${m.label}   $count$gap"
+        }
+        lines.joinToString("\n").ifEmpty { "No supported selection" }
+    }
+
+    private fun current(revision: Long): Boolean =
+        settings.exportToHealthConnect && prefs.getLong("revision", 0) == revision
+
+    /** Per-batch upserts survive process death at either side of the ledger commit. */
+    private suspend fun write(
+        m: Metric, p: ExportPlan, until: Long, clock: RingClock, revision: Long,
+    ): Int {
+        val selected = outputs(m, p, until, clock)
+        val prior = ledger.receipts(m, p.since, until)
+        var count = 0
+        for (chunk in selected.records.chunked(200)) {
+            val changes = chunk.mapNotNull { o ->
+                val old = prior[o.id]
+                if (old != null && (old.start < p.since || old.end > until)) return@mapNotNull null
+                val receipt = o.update(old, System.currentTimeMillis(), old != null && old.version < revision)
+                receipt?.let { o to it }
+            }
+            if (changes.isEmpty()) continue
+            check(current(revision) && (m != Metric.SLEEP || settings.estimateSleep))
+            writer.insert(changes)
+            ledger.commit(m, changes.map { it.second })
+            count += changes.size
+        }
+        if (m == Metric.SLEEP && current(revision) && settings.estimateSleep) {
+            // Only replacements with an actual receipt can retire an earlier estimate. No
+            // deletion on a failed insert, a partial restore, a missing interval or another app.
+            val saved = ledger.receipts(m, p.since, until)
+            val confirmed = selected.records.filter { saved[it.id]?.fingerprint == it.fingerprint() }
+            val obsolete = obsoleteSleep(prior.values.toList(), confirmed, selected.coverage, p.since, until)
+            if (obsolete.isNotEmpty() && current(revision)) {
+                writer.retireSleep(obsolete)
+                ledger.retire(obsolete)
+            }
+        }
+        if (current(revision)) {
+            val status = "$count written · ${selected.records.size} eligible · ${selected.missing} missing"
+            check(prefs.edit().putLong("through-${m.name}", until)
+                .putString("status-${m.name}", status).commit())
+        }
+        return count
+    }
+
+    /** Count pending per-metric records, including locally held types awaiting grants. */
+    suspend fun pendingCountForRing(address: String): Int? = withContext(Dispatchers.IO) {
+        val p = plan
+        val clock = clock()
+        if (!settings.exportToHealthConnect || p.metrics.isEmpty() || !verified(clock)) return@withContext null
+        val revision = prefs.getLong("revision", 0)
         val now = System.currentTimeMillis()
-        steps.refresh(now)
-        // From a quarter boundary: a window starting mid-quarter would see only that quarter's tail
-        // and could rewrite it under the same id with less than it really held.
-        val since = if (windowMillis == null) 0L else Math.floorDiv(now - windowMillis, StepQuarters.QUARTER_MS) * StepQuarters.QUARTER_MS
-        // Up to the quarter in progress, which is still counting.
-        val until = Math.floorDiv(now, StepQuarters.QUARTER_MS) * StepQuarters.QUARTER_MS
-        var written = 0
-        for ((ringId, rows) in steps.quarters(since, until).groupBy { it.ringId }) {
-            val records = writer.mapQuarterSteps(ringId, rows.map { QuarterSteps(it.startMillis, it.steps, it.worn) })
-            if (records.isEmpty()) continue
-            records.chunked(BATCH).forEach { writer.insert(it) }
-            written += records.size
+        var total = 0
+        for (m in supported(p)) {
+            val through = prefs.getLong("through-${m.name}", p.since)
+            var from = maxOf(p.since, minOf(through, now) - 7 * DAY)
+            while (from < now) {
+                val until = minOf(now, from + 30 * DAY)
+                val known = ledger.receipts(m, from, until)
+                total += outputs(m, p.copy(since = from), until, clock).records.count { o ->
+                    val old = known[o.id]
+                    o.ring == address && o.update(old, now, old != null && old.version < revision) != null
+                }
+                from = until
+            }
         }
-        return written
+        total
     }
 
-    /** Remove every steps record written so far — older versions wrote them on a wrong basis. */
-    suspend fun deleteExportedSteps(): Boolean = runCatching {
-        if (!settings.exportToHealthConnect || !hasPermissions()) return false
-        localSpan()?.let { (from, to) -> writer.deleteSteps(from, to) }
-        true
-    }.getOrDefault(false)
-
-    /**
-     * Once, after the upgrade that dated steps by the phone's clock: replace what earlier versions
-     * wrote, which sits under other ids and would otherwise count the same walk twice.
-     *
-     * Returns the quarters written, or null when nothing was pending or it could not run. A failure
-     * leaves it pending, to be tried again on the next sync, rather than half done and forgotten.
-     */
-    suspend fun migrateStepsIfPending(): Int? {
-        if (!settings.stepsPhoneClockPending) return null
-        if (!settings.exportToHealthConnect || !hasPermissions()) return null
-        if (steps.oldestReading() == null) {
-            settings.stepsPhoneClockPending = false
-            return null
-        }
-        return try {
-            L.i("migrating steps to phone-clock quarters")
-            check(deleteExportedSteps()) { "could not remove the old steps" }
-            exportSteps(windowMillis = null).also { settings.stepsPhoneClockPending = false }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            L.e("steps migration failed; will retry", e)
-            null
-        }
+    /** Called after a normal ring sync. Any retry reads Room independently from Bluetooth. */
+    suspend fun exportAllPending(clock: RingClock): Int = try {
+        val (count, again) = exportPass(clock)
+        if (again) retry()
+        count
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        retry()
+        0
     }
 
-    /**
-     * Sleep STAGES are deliberately NOT exported.
-     *
-     * The obvious-looking derivation — treat a contiguous run on the ring's "sleep" channel (0x00)
-     * as a night — is wrong. Measured over 43 hours of real data, the ring streams that channel
-     * continuously whether or not anyone is asleep, and the SpO2-bearing epochs are spread evenly
-     * across all 24 hours. Applying the contiguity rule to that data produced a single 32-hour
-     * "sleep session".
-     *
-     * The ring also never transmits a hypnogram: the vendor app derives sleep from the same raw
-     * signals we already store. Detecting sleep from heart rate and motion is therefore possible,
-     * but it is analysis rather than protocol, and until it is validated against something it would
-     * be inventing sleep the user did not have. Health data is exactly where guessing is worst.
-     */
-    suspend fun deleteExportedSleepSessions(): Boolean = runCatching {
-        if (!settings.estimateSleep || !settings.exportToHealthConnect || !hasPermissions()) return false
-        writer.deleteAllSleepSessions()
-        true
-    }.getOrDefault(false)
+    internal suspend fun exportPass(clock: RingClock = clock()): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val revision = prefs.getLong("revision", 0)
+            val p = plan
+            if (!current(revision) || p.metrics.isEmpty() || !isAvailable() || !verified(clock)) {
+                return@withLock 0 to false
+            }
+            val allowed = granted()
+            val selected = supported(p)
+            val ready = selected.filterTo(mutableSetOf()) { permission(it) in allowed }
+            val now = System.currentTimeMillis()
+            var total = 0
+            var more = false
+            val failed = runMetrics(selected, ready) { m ->
+                // Retain the oldest unfinished window after a permission outage. Revisit the tail
+                // for late readings, backfilled fields and sleep periods that finished since.
+                val previous = prefs.getLong("through-${m.name}", p.since)
+                val from = maxOf(p.since, minOf(previous, now) - 7 * DAY)
+                val until = minOf(now, from + 30 * DAY)
+                if (until > from) total += write(m, p.copy(since = from), until, clock, revision)
+                if (until < now) more = true
+            }
+            if (current(revision)) for (m in failed) {
+                prefs.edit().putString("status-${m.name}", "Paused · local retry pending").apply()
+            }
+            total to (more || failed.isNotEmpty())
+        }
+    }
 
     private companion object {
-        const val BATCH = 500
-        const val MAX_BATCHES = 200
-        /** Above this the sensor is not reading a finger. */
-        const val MAX_SKIN_TEMP = 42.0
-        const val HOUR_MS = 3_600_000L
-        const val SLEEP_WINDOW_SECONDS = 7 * 24 * 3600L
-        /** Quarters change only while they are current; two days covers any late sync. */
-        const val STEPS_WINDOW_MS = 2 * 24 * 3600_000L
-        /** Two missing epochs still counts as the same night. */
-        const val MAX_GAP_SECONDS = 450L
-        const val MIN_SESSION_SECONDS = 30 * 60L
+        val lock = Mutex()
+    }
+}
+
+/** Retry only stored data. Never bind to RingService, start a scan or connect a ring. */
+class HealthWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result {
+        val settings = Settings(applicationContext)
+        if (!settings.exportToHealthConnect) return Result.success()
+        val repo = RingRepository(RingDatabase.get(applicationContext).dao())
+        return try {
+            val (_, again) = HealthExporter(applicationContext, repo, settings).exportPass()
+            if (again) Result.retry() else Result.success()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+
+    companion object {
+        fun schedule(context: Context) {
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                "health-connect-local-export", ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<HealthWorker>()
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 2, TimeUnit.MINUTES)
+                    .build(),
+            )
+        }
     }
 }

@@ -1,7 +1,6 @@
 package io.github.ringlink.ble
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -11,7 +10,9 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
-import io.github.ringlink.L
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import io.github.ringlink.protocol.RingTransport
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -19,176 +20,330 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * The Bluetooth half of the client: one GATT connection to the ring, exposed to the protocol layer
- * as a [RingTransport].
- *
- * Android allows a single outstanding GATT operation per connection, so writes are serialised
- * through a mutex and each one waits for its completion callback before the next begins.
- */
+/** Each physical link has its own input queue. A session never writes to a replacement link. */
 @SuppressLint("MissingPermission")
-class RingBleClient(private val context: Context) : RingTransport {
-
-    override val incoming = Channel<ByteArray>(capacity = 256)
-
-    private var gatt: BluetoothGatt? = null
-    private val writeLock = Mutex()
-    private val readLock = Mutex()
-    @Volatile private var pendingRead: Pair<UUID, CompletableDeferred<ByteArray?>>? = null
+class RingBleClient(
+    private val context: Context,
+    private val allowed: () -> Boolean,
+) {
+    @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var frames = Channel<ByteArray>(256)
+    private val operations = Mutex()
+    private var ready = CompletableDeferred<Boolean>()
+    private var pendingRead: Pair<UUID, CompletableDeferred<ByteArray?>>? = null
     private var pendingWrite: CompletableDeferred<Boolean>? = null
-    @Volatile private var pendingRssi: CompletableDeferred<Int?>? = null
-    private var connected = CompletableDeferred<Boolean>()
-    private var servicesReady = CompletableDeferred<Boolean>()
-
-    @Volatile var isConnected: Boolean = false
+    private var pendingRssi: CompletableDeferred<Int?>? = null
+    @Volatile var phase = LinkPhase.DISCONNECTED
         private set
-
-    /** Set when the user asked to disconnect, so a drop is not auto-reconnected. */
-    @Volatile private var closing = false
-
-    /**
-     * True while a patient background connect is pending.
-     *
-     * The ring advertises only intermittently, so a direct connect that happens to miss its window
-     * fails after 30 s. Rather than hammering it, we then arm an opportunistic connect and wait.
-     * Callers must not tear that down to start yet another direct attempt.
-     */
-    @Volatile var backgroundConnectArmed: Boolean = false
+    @Volatile var issue: String? = null
         private set
-
-    var onConnectionChange: ((Boolean) -> Unit)? = null
-
-    /**
-     * Called once notifications are enabled on a new connection — the point from which the ring
-     * can actually be talked to. Fires for a background connect as well as a direct one, which is
-     * the point: a background connect lands with nobody awaiting it.
-     */
+    @Volatile private var nextTry = 0L
+    private var setupDeadline = 0L
+    private val setupTimer = Handler(Looper.getMainLooper())
+    private var pendingMtu: Runnable? = null
+    @Volatile var negotiatedMtu: Int? = null
+        private set
+    private var failures = 0
+    private var backgroundNext = false
+    val requests = AtomicInteger()
+    val drops = AtomicInteger()
+    val retries = AtomicInteger()
+    val isConnected get() = phase == LinkPhase.READY
+    val connecting get() = gatt != null && !isConnected
+    var onChange: ((LinkPhase) -> Unit)? = null
     var onReady: (() -> Unit)? = null
 
+    private fun transition(to: LinkPhase) {
+        phase = to
+        onChange?.invoke(to)
+    }
+
+    /**
+     * A history notification may contain several records. Ask for room once, before any
+     * discovery or subscription operation. An MTU is a transport limit, never a frame size.
+     * Some controllers keep an existing MTU without sending a callback to this client.
+     */
+    private fun negotiateMtu(g: BluetoothGatt) {
+        val fallback = Runnable { discoverAfterMtu(g) }
+        pendingMtu = fallback
+        val waiting = setupTimer.postDelayed(fallback, MTU_WAIT_MS)
+        requests.incrementAndGet()
+        if (!waiting || !runCatching { g.requestMtu(REQUESTED_MTU) }.getOrDefault(false)) {
+            discoverAfterMtu(g)
+        }
+    }
+
+    /** Only the first of the callback, refusal and timeout may advance this connection. */
+    @Synchronized private fun discoverAfterMtu(g: BluetoothGatt) {
+        if (g !== gatt || phase != LinkPhase.DISCOVERING) return
+        val timer = pendingMtu ?: return
+        pendingMtu = null
+        setupTimer.removeCallbacks(timer)
+        if (!allowed()) return disconnect()
+        requests.incrementAndGet()
+        if (!runCatching { g.discoverServices() }.getOrDefault(false)) fail("Discovery refused")
+    }
+
+    /** All callbacks check identity while holding the same monitor used by replacement and pause. */
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    isConnected = true
-                    backgroundConnectArmed = false
-                    onConnectionChange?.invoke(true)
-                    if (!connected.isCompleted) connected.complete(true)
-                    g.discoverServices()
-                }
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    isConnected = false
-                    onConnectionChange?.invoke(false)
-                    if (!connected.isCompleted) connected.complete(false)
-                    if (!servicesReady.isCompleted) servicesReady.complete(false)
-                    // Re-arm as a background connect: g.connect() on an existing GATT puts the
-                    // address on the controller allow-list, so the link returns by itself when the
-                    // ring next advertises. Skip it if we closed the link deliberately.
-                    if (!closing) runCatching { g.connect() }
+            synchronized(this@RingBleClient) {
+                if (g !== gatt) return
+                if (!allowed()) return disconnect()
+                if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    fail("Bluetooth disconnected ($status)")
+                } else if (newState == BluetoothProfile.STATE_CONNECTED &&
+                    phase in setOf(LinkPhase.RECONNECTING, LinkPhase.CONNECTING)
+                ) {
+                    transition(LinkPhase.DISCOVERING)
+                    setupDeadline = SystemClock.elapsedRealtime() + 20_000
+                    negotiateMtu(g)
                 }
             }
         }
 
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            synchronized(this@RingBleClient) {
+                if (g !== gatt) return
+                if (status == BluetoothGatt.GATT_SUCCESS && mtu > 0) negotiatedMtu = mtu
+                discoverAfterMtu(g)
+            }
+        }
+
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val started = status == BluetoothGatt.GATT_SUCCESS && subscribe(g)
-            L.i("services discovered status=$status subscribe-started=$started")
-            // Do NOT report ready here: enabling notifications is itself a GATT write, and until
-            // the ring acknowledges it no notifications arrive — so an immediate command would sit
-            // unanswered and time out. Completion happens in onDescriptorWrite.
-            if (!started && !servicesReady.isCompleted) servicesReady.complete(false)
+            synchronized(this@RingBleClient) {
+                if (g !== gatt || phase != LinkPhase.DISCOVERING || pendingMtu != null) return
+                if (!allowed()) return disconnect()
+                transition(LinkPhase.SUBSCRIBING)
+                requests.incrementAndGet()
+                if (status != BluetoothGatt.GATT_SUCCESS || !runCatching { subscribe(g) }.getOrDefault(false)) {
+                    fail("Could not subscribe to ring updates")
+                }
+            }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-            if (d.uuid != CCCD) return
-            val ok = status == BluetoothGatt.GATT_SUCCESS
-            L.i("notifications enabled=$ok")
-            if (!servicesReady.isCompleted) servicesReady.complete(ok)
-            if (ok) onReady?.invoke()
+            synchronized(this@RingBleClient) {
+                if (d.uuid != CCCD) return
+                val next = LinkPolicy.subscribeResult(g, gatt, phase, status == BluetoothGatt.GATT_SUCCESS) ?: return
+                if (!allowed()) return disconnect()
+                if (next == LinkPhase.BACKOFF) return fail("Subscription failed ($status)")
+                failures = 0
+                issue = null
+                transition(LinkPhase.READY)
+                ready.complete(true)
+                onReady?.invoke()
+            }
         }
 
-        override fun onCharacteristicRead(
-            g: BluetoothGatt,
-            ch: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int,
-        ) {
-            completeRead(ch, if (status == BluetoothGatt.GATT_SUCCESS) value else null)
+        override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+            synchronized(this@RingBleClient) {
+                if (g === gatt) pendingRead?.takeIf { it.first == ch.uuid }?.second?.complete(
+                    value.takeIf { status == BluetoothGatt.GATT_SUCCESS },
+                )
+            }
         }
 
-        @Deprecated("Pre-33 callback; the modern one above carries the value directly.")
-        override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
-            @Suppress("DEPRECATION")
-            completeRead(ch, if (status == BluetoothGatt.GATT_SUCCESS) ch.value else null)
-        }
+        @Deprecated("Pre-33")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) =
+            onCharacteristicRead(g, ch, ch.value ?: byteArrayOf(), status)
 
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
-            pendingWrite?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            synchronized(this@RingBleClient) {
+                if (g === gatt && ch.uuid == WRITE_CHAR) pendingWrite?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            }
         }
 
         override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
-            // LE reports -127..20 dBm; 127 is the controller saying it has no value.
-            pendingRssi?.complete(rssi.takeIf { status == BluetoothGatt.GATT_SUCCESS && it in -127..20 })
+            synchronized(this@RingBleClient) {
+                if (g === gatt) pendingRssi?.complete(rssi.takeIf { status == BluetoothGatt.GATT_SUCCESS && it in -127..20 })
+            }
         }
 
-        // API 33+ delivers the value as a parameter; older devices read it off the characteristic.
-        override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            ch: BluetoothGattCharacteristic,
-            value: ByteArray,
-        ) {
-            if (ch.uuid == NOTIFY_CHAR) incoming.trySend(value)
+        override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+            synchronized(this@RingBleClient) {
+                if (g !== gatt || !isConnected || !allowed() || ch.uuid != NOTIFY_CHAR) return
+                if (frames.trySend(value.copyOf()).isFailure) {
+                    drops.incrementAndGet()
+                    fail("Receive queue overflow")
+                }
+            }
         }
 
-        @Deprecated("Pre-33 callback", ReplaceWith(""))
+        @Deprecated("Pre-33")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
-            if (ch.uuid == NOTIFY_CHAR) ch.value?.let { incoming.trySend(it.copyOf()) }
+            ch.value?.let { onCharacteristicChanged(g, ch, it) }
         }
     }
 
-    /** Connect to an already-bonded ring. Bonds are shared per device, not per app. */
-    suspend fun connect(address: String, timeoutMs: Long = 30_000): Boolean {
-        // A patient background connect is already waiting for the ring to advertise. Starting
-        // another direct attempt would tear it down — which is how the ring ended up unreachable
-        // indefinitely: every retry cancelled the one mechanism that could still succeed.
-        if (backgroundConnectArmed) return false
-        disconnect()
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            ?: return false
-        val adapter: BluetoothAdapter = manager.adapter ?: return false
-        if (!adapter.isEnabled) return false
-        val device = runCatching { adapter.getRemoteDevice(address) }.getOrNull() ?: return false
-
-        connected = CompletableDeferred()
-        servicesReady = CompletableDeferred()
-        closing = false
-        // A DIRECT connect (autoConnect = false) for the first attempt: it is fast and bounded.
-        // autoConnect = true would be opportunistic — it waits for the ring to advertise, which can
-        // take minutes. Background persistence is instead arranged on disconnect, by re-arming the
-        // same GATT object, which gives allow-list behaviour without the slow first connect.
-        gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-
-        val up = withTimeoutOrNull(timeoutMs) { connected.await() } ?: false
-        if (!up) {
-            armBackgroundConnect(device)
-            return false
-        }
-        return withTimeoutOrNull(timeoutMs) { servicesReady.await() } ?: false
+    @Synchronized private fun closeLink() {
+        val old = gatt
+        gatt = null
+        pendingMtu?.let { setupTimer.removeCallbacks(it) }
+        pendingMtu = null
+        negotiatedMtu = null
+        ready.complete(false)
+        pendingWrite?.complete(false)
+        pendingRead?.second?.complete(null)
+        pendingRssi?.complete(null)
+        frames.close(IOException(issue ?: "Connection closed"))
+        old?.let { runCatching { it.disconnect() }; runCatching { it.close() } }
     }
 
-    /**
-     * Ask the controller to connect whenever the ring next shows up.
-     *
-     * autoConnect puts the address on the allow-list with no timeout: slow to land, but it does not
-     * need to coincide with an advertising window the way a direct connect does.
-     */
-    private fun armBackgroundConnect(device: BluetoothDevice) {
-        runCatching { gatt?.close() }
-        closing = false
-        backgroundConnectArmed = true
-        gatt = device.connectGatt(context, true, callback, BluetoothDevice.TRANSPORT_LE)
-        L.i("direct connect missed the ring's advertising window; waiting in the background")
+    @Synchronized fun disconnect() {
+        issue = null
+        closeLink()
+        backgroundNext = false
+        failures = 0
+        nextTry = 0
+        transition(LinkPhase.DISCONNECTED)
+    }
+
+    @Synchronized private fun fail(reason: String) {
+        issue = reason
+        closeLink()
+        nextTry = SystemClock.elapsedRealtime() + LinkPolicy.retryMs(++failures)
+        backgroundNext = true
+        transition(LinkPhase.BACKOFF)
+    }
+
+    @Synchronized fun checkSetup() {
+        if (connecting && SystemClock.elapsedRealtime() >= setupDeadline) fail("Bluetooth setup timed out")
+    }
+
+    /** Direct once, then a single Android-managed background request. It is never replaced by a refresh. */
+    suspend fun connect(address: String): Boolean {
+        val wait = synchronized(this) {
+            if (!allowed()) return false
+            if (isConnected) return true
+            checkSetup()
+            if (connecting || SystemClock.elapsedRealtime() < nextTry) return false
+            val manager = context.getSystemService(BluetoothManager::class.java) ?: return false
+            val device = runCatching { manager.adapter?.takeIf { it.isEnabled }?.getRemoteDevice(address) }
+                .getOrNull() ?: return false
+            val background = backgroundNext
+            if (background) retries.incrementAndGet()
+            ready = CompletableDeferred()
+            frames = Channel(256)
+            setupDeadline = SystemClock.elapsedRealtime() + if (background) 600_000 else 30_000
+            transition(if (background) LinkPhase.RECONNECTING else LinkPhase.CONNECTING)
+            requests.incrementAndGet()
+            gatt = runCatching {
+                if (allowed()) device.connectGatt(context, background, callback, BluetoothDevice.TRANSPORT_LE) else null
+            }.getOrNull()
+            if (gatt == null) fail("Connection refused")
+            if (background) return false
+            ready
+        }
+        return withTimeoutOrNull(50_000) { wait.await() } ?: synchronized(this) {
+            if (ready === wait && connecting) fail("Connection timed out")
+            isConnected
+        }
+    }
+
+    @Synchronized fun stream(reset: Boolean = true): RingTransport {
+        val link = gatt ?: throw IOException("Disconnected")
+        if (!allowed() || !isConnected) throw IOException("Ring unavailable")
+        val queue = frames
+        while (reset && queue.tryReceive().isSuccess) { /* discard old session responses */ }
+        return object : RingTransport {
+            override val incoming = queue
+            override suspend fun write(bytes: ByteArray) {
+                if (!send(link, bytes)) throw IOException("Bluetooth write refused or paused")
+            }
+        }
+    }
+
+    fun current(stream: RingTransport) = stream.incoming === frames && isConnected && allowed()
+
+    suspend fun writeOnce(bytes: ByteArray, permitted: () -> Boolean = { true }): Boolean {
+        val link = gatt ?: return false
+        return send(link, bytes, permitted)
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun send(link: BluetoothGatt, bytes: ByteArray, permitted: () -> Boolean = { true }): Boolean = operations.withLock {
+        val done = CompletableDeferred<Boolean>()
+        val started = synchronized(this) {
+            if (!LinkPolicy.mayWrite(link, gatt, phase, allowed) || !permitted()) return@withLock false
+            val ch = link.getService(SERVICE)?.getCharacteristic(WRITE_CHAR) ?: return@withLock false
+            pendingWrite = done
+            requests.incrementAndGet()
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    link.writeCharacteristic(ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                } else {
+                    ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ch.value = bytes
+                    link.writeCharacteristic(ch)
+                }
+            }.getOrDefault(false)
+        }
+        try {
+            started && withTimeoutOrNull(WRITE_TIMEOUT_MS) { done.await() } == true
+        } finally {
+            synchronized(this) {
+                pendingWrite = null
+                if (started && !done.isCompleted && gatt === link) fail("Write timed out")
+            }
+        }
+    }
+
+    suspend fun writeReliably(bytes: ByteArray, attempts: Int = 3): Boolean {
+        val link = gatt ?: return false
+        repeat(attempts) { attempt ->
+            if (!allowed() || link !== gatt) return false
+            if (send(link, bytes)) return true
+            delay(RETRY_BASE_MS + attempt * RETRY_STEP_MS)
+        }
+        return false
+    }
+
+    suspend fun readRssi(): Int? = operations.withLock {
+        val link = gatt ?: return@withLock null
+        val done = CompletableDeferred<Int?>()
+        synchronized(this) {
+            if (link !== gatt || !isConnected || !allowed()) return@withLock null
+            pendingRssi = done
+            requests.incrementAndGet()
+            if (!runCatching { link.readRemoteRssi() }.getOrDefault(false)) done.complete(null)
+        }
+        try {
+            withTimeoutOrNull(RSSI_TIMEOUT_MS) { done.await() }
+        } finally {
+            synchronized(this) { pendingRssi = null }
+        }
+    }
+
+    suspend fun readDeviceInfo(): DeviceInfo? {
+        val link = gatt ?: return null
+        val service = link.getService(DIS_SERVICE) ?: return null
+        suspend fun read(uuid: UUID): String? = operations.withLock {
+            val ch = service.getCharacteristic(uuid) ?: return@withLock null
+            val slot = CompletableDeferred<ByteArray?>()
+            synchronized(this) {
+                if (link !== gatt || !isConnected || !allowed()) return@withLock null
+                pendingRead = uuid to slot
+                requests.incrementAndGet()
+                if (!runCatching { link.readCharacteristic(ch) }.getOrDefault(false)) slot.complete(null)
+            }
+            try {
+                withTimeoutOrNull(READ_TIMEOUT_MS) { slot.await() }?.toString(Charsets.UTF_8)?.trim()?.ifEmpty { null }
+            } finally {
+                synchronized(this) {
+                    pendingRead = null
+                    if (!slot.isCompleted && link === gatt) fail("Device information read interrupted")
+                }
+            }
+        }
+        return DeviceInfo(read(DIS_MANUFACTURER), read(DIS_MODEL), null, read(DIS_FIRMWARE), read(DIS_HARDWARE))
+            .takeUnless { it.isEmpty }
     }
 
     private fun subscribe(g: BluetoothGatt): Boolean {
@@ -198,7 +353,7 @@ class RingBleClient(private val context: Context) : RingTransport {
         val cccd = notify.getDescriptor(CCCD) ?: return false
         return if (Build.VERSION.SDK_INT >= 33) {
             g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
-                BluetoothGatt.GATT_SUCCESS
+                android.bluetooth.BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             run {
@@ -208,136 +363,19 @@ class RingBleClient(private val context: Context) : RingTransport {
         }
     }
 
-    override suspend fun write(bytes: ByteArray) {
-        writeOnce(bytes)
-    }
-
-    /**
-     * Write once and report whether the ring actually acknowledged it.
-     *
-     * Android permits a single outstanding GATT operation per connection, so a write issued while
-     * another is in flight is refused outright — the return value is the only way to know that
-     * happened.
-     */
-    suspend fun writeOnce(bytes: ByteArray): Boolean = writeLock.withLock {
-        val g = gatt ?: return@withLock false
-        val ch = g.getService(SERVICE)?.getCharacteristic(WRITE_CHAR) ?: return@withLock false
-        val done = CompletableDeferred<Boolean>()
-        pendingWrite = done
-        val started = if (Build.VERSION.SDK_INT >= 33) {
-            g.writeCharacteristic(
-                ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-            ) == BluetoothGatt.GATT_SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            run {
-                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                ch.value = bytes
-                g.writeCharacteristic(ch)
-            }
-        }
-        val ok = started && (withTimeoutOrNull(WRITE_TIMEOUT_MS) { done.await() } ?: false)
-        pendingWrite = null
-        ok
-    }
-
-    /**
-     * The link's signal strength in dBm, or null when it cannot be read just now.
-     *
-     * Not a GATT operation — the stack answers it from the controller, without the busy flag that
-     * makes writes wait for each other — so it stays off the write lock: a buzz never queues
-     * behind it. Reads are serialised across rings instead, one request in the stack at a time.
-     */
-    suspend fun readRssi(): Int? = rssiLock.withLock {
-        val g = gatt ?: return@withLock null
-        val slot = CompletableDeferred<Int?>()
-        pendingRssi = slot
-        try {
-            if (g.readRemoteRssi()) withTimeoutOrNull(RSSI_TIMEOUT_MS) { slot.await() } else null
-        } finally {
-            pendingRssi = null
-        }
-    }
-
-    /**
-     * Keep trying until the ring takes the command.
-     *
-     * Used for one-shot commands like a buzz, which have no stream to recover them: the sync engine
-     * re-reads a page it failed to ack, but a dropped buzz is simply a buzz the user never feels.
-     */
-    private fun completeRead(ch: BluetoothGattCharacteristic, value: ByteArray?) {
-        pendingRead?.takeIf { it.first == ch.uuid }?.second?.complete(value)
-    }
-
-    /**
-     * Read the ring's Device Information Service.
-     *
-     * This is standard Bluetooth (service 0x180a), not the vendor's protocol — no undocumented
-     * command is sent, so it carries none of the risk that probing the proprietary opcode space
-     * does. It is also the only trustworthy way to know the hardware: the generation is otherwise
-     * inferred from the advertised name, which a user can rename.
-     */
-    suspend fun readDeviceInfo(): DeviceInfo? {
-        val g = gatt ?: return null
-        val service = g.getService(DIS_SERVICE) ?: return null
-        suspend fun read(uuid: UUID): String? {
-            val ch = service.getCharacteristic(uuid) ?: return null
-            return readLock.withLock {
-                val slot = CompletableDeferred<ByteArray?>()
-                pendingRead = ch.uuid to slot
-                if (!g.readCharacteristic(ch)) {
-                    pendingRead = null
-                    return@withLock null
-                }
-                val bytes = withTimeoutOrNull(READ_TIMEOUT_MS) { slot.await() }
-                pendingRead = null
-                bytes?.toString(Charsets.UTF_8)?.trim { it <= ' ' }?.takeIf { it.isNotEmpty() }
-            }
-        }
-        val info = DeviceInfo(
-            manufacturer = read(DIS_MANUFACTURER),
-            model = read(DIS_MODEL),
-            serial = read(DIS_SERIAL),
-            firmware = read(DIS_FIRMWARE),
-            hardware = read(DIS_HARDWARE),
-        )
-        return if (info.isEmpty) null else info
-    }
-
-    suspend fun writeReliably(bytes: ByteArray, attempts: Int = 8): Boolean {
-        repeat(attempts) { attempt ->
-            if (writeOnce(bytes)) return true
-            delay(RETRY_BASE_MS + attempt * RETRY_STEP_MS)
-        }
-        return false
-    }
-
-    fun disconnect() {
-        closing = true
-        backgroundConnectArmed = false
-        gatt?.let {
-            runCatching { it.disconnect() }
-            runCatching { it.close() }
-        }
-        gatt = null
-        isConnected = false
-    }
-
     companion object {
         val SERVICE: UUID = UUID.fromString("8327ad99-2d87-4a22-a8ce-6dd7971c0437")
         val WRITE_CHAR: UUID = UUID.fromString("8327ad98-2d87-4a22-a8ce-6dd7971c0437")
         val NOTIFY_CHAR: UUID = UUID.fromString("8327ad97-2d87-4a22-a8ce-6dd7971c0437")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        private const val REQUESTED_MTU = 517
+        private const val MTU_WAIT_MS = 2_500L
         private const val WRITE_TIMEOUT_MS = 5_000L
         private const val READ_TIMEOUT_MS = 3_000L
         private const val RSSI_TIMEOUT_MS = 500L
 
-        /** One RSSI read at a time across every ring's connection. */
-        private val rssiLock = Mutex()
-
         private val DIS_SERVICE: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
         private val DIS_MODEL: UUID = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb")
-        private val DIS_SERIAL: UUID = UUID.fromString("00002a25-0000-1000-8000-00805f9b34fb")
         private val DIS_FIRMWARE: UUID = UUID.fromString("00002a26-0000-1000-8000-00805f9b34fb")
         private val DIS_HARDWARE: UUID = UUID.fromString("00002a27-0000-1000-8000-00805f9b34fb")
         private val DIS_MANUFACTURER: UUID = UUID.fromString("00002a29-0000-1000-8000-00805f9b34fb")

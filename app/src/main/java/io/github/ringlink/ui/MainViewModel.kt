@@ -11,6 +11,7 @@ import io.github.ringlink.ble.DiscoveredRing
 import io.github.ringlink.ble.RingBleClient
 import io.github.ringlink.ble.RingScanner
 import io.github.ringlink.ble.RingService
+import io.github.ringlink.data.CollectionPolicy
 import io.github.ringlink.L
 import io.github.ringlink.backup.BackupSettings
 import io.github.ringlink.backup.BackupFolder
@@ -87,9 +88,9 @@ data class UiState(
     val healthConnectAvailable: Boolean = false,
     val healthConnectGranted: Boolean = false,
     val notificationAccess: Boolean = false,
-    val buzzOnNotifications: Boolean = true,
-    val buzzOnCalls: Boolean = true,
-    val exportToHealthConnect: Boolean = true,
+    val buzzOnNotifications: Boolean = false,
+    val buzzOnCalls: Boolean = false,
+    val exportToHealthConnect: Boolean = false,
     val estimateSleep: Boolean = true,
     val stepGoal: Int = 10_000,
     val exportMessage: String? = null,
@@ -116,14 +117,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui
 
-    private val clock = RingClock(settings.epochAnchor)
+    private val clock get() = RingClock(settings.epochAnchor)
 
     /** Counters are stored raw, so a window is converted through the ring's own clock. */
     private val window = MutableStateFlow(HistoryWindow.DAY)
     val selectedWindow: StateFlow<HistoryWindow> = window
 
     private fun cursorFor(w: HistoryWindow): Long =
-        clock.cursorForNow(System.currentTimeMillis() / 1000) - w.seconds
+        clock.recordCounterForNow(System.currentTimeMillis() / 1000) - w.seconds
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val history: StateFlow<List<EpochEntity>> = window
@@ -223,7 +224,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis / 1000
-        return clock.cursorForNow(midnight)
+        return clock.recordCounterForNow(midnight)
     }
 
     private val today = MutableStateFlow(todayStartCounter())
@@ -241,6 +242,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     /** Over the last day rather than since midnight: a morning reading needs last night to exist. */
+    @OptIn(ExperimentalCoroutinesApi::class)
     val restingHeartRate: StateFlow<Int?> = today
         .flatMapLatest { repo.restingHeartRate(it - DAY_SECONDS, it + DAY_SECONDS) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -302,6 +304,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Convert a stored counter to a wall-clock instant for charting. */
     fun timeOf(counter: Long): Long = clock.toUnixSeconds(counter)
+
+    suspend fun verified() = settings.epochCalibrated && repo.timelinesVerified(settings.epochAnchor)
 
     val service: StateFlow<RingService.State> = RingService.observable
 
@@ -405,6 +409,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Adopt a discovered ring: storing it makes the service connect, which performs the bonding. */
     fun addDiscovered(ring: DiscoveredRing) {
+        CollectionPolicy(getApplication()).allow(false)
+        RingService.applyPolicy(getApplication())
+        io.github.ringlink.bridge.Scopes.revoke(getApplication())
         settings.addRing(Ring(ring.address, ring.name))
         stopScan()
         refresh()
@@ -412,13 +419,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun addRing(ring: BondedRing) {
+        CollectionPolicy(getApplication()).allow(false)
+        RingService.applyPolicy(getApplication())
+        io.github.ringlink.bridge.Scopes.revoke(getApplication())
         settings.addRing(Ring(ring.address, ring.name))
         refresh()
         RingService.start(getApplication())
     }
 
     fun removeRing(address: String) {
+        io.github.ringlink.bridge.Scopes.revoke(getApplication())
         settings.removeRing(address)
+        CollectionPolicy(getApplication()).allow(false)
+        RingService.applyPolicy(getApplication())
         refresh()
     }
 
@@ -429,6 +442,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setBuzzOnCalls(on: Boolean) {
         settings.buzzOnCalls = on
+        RingService.applyPolicy(getApplication())
         _ui.update { it.copy(buzzOnCalls = on) }
     }
 
@@ -534,7 +548,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() = RingService.start(getApplication())
     fun syncNow() = RingService.start(getApplication(), RingService.ACTION_SYNC)
     fun testBuzz() = RingService.start(getApplication(), RingService.ACTION_BUZZ)
-    fun reExport() = RingService.start(getApplication(), RingService.ACTION_REEXPORT)
 
     // ---- backups ----------------------------------------------------------------------------
 

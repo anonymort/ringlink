@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Alignment
@@ -23,7 +24,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import io.github.ringlink.data.Coverage
-import io.github.ringlink.data.DeviceStateEntity
 import io.github.ringlink.data.EpochEntity
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -37,6 +37,7 @@ fun HistoryScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
     val states by vm.deviceStates.collectAsState()
     val summary by vm.summary.collectAsState()
     val window by vm.selectedWindow.collectAsState()
+    val service by vm.service.collectAsState()
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
 
@@ -67,6 +68,11 @@ fun HistoryScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
             }
         }
 
+        val verified by produceState(false, rows, service.lastSyncAt) { value = vm.verified() }
+        if (rows.isNotEmpty() && !verified) {
+            Text("Clock unverified. Trends are paused. The original counters remain available in the full CSV.")
+            return@Column
+        }
         SourcesCard(vm)
 
         if (rows.isEmpty()) {
@@ -83,6 +89,8 @@ fun HistoryScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
             }
             return@Column
         }
+
+        TrendPanels(vm, rows, states)
 
         summary?.let { s ->
             Card(Modifier.fillMaxWidth()) {
@@ -128,32 +136,8 @@ fun HistoryScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
             }
         }
 
-        NightsCard(vm)
-
-        if (states.isNotEmpty()) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Skin temperature", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Shown per day rather than as a trend line: these readings only arrive " +
-                            "while the phone is connected to the ring, and drawing a line through " +
-                            "clusters hours apart would invent a shape the data does not have.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    DailyTemperature(states)
-                    Text(
-                        "Lows near room temperature are the ring off the finger — skin temperature " +
-                            "only means something while it is worn.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            }
-        }
-
         Text(
-            "Heart rate and its companions come from the ring's stored history, so they cover the " +
-                "whole period. Temperature and battery arrive only while the phone is connected, " +
-                "so those traces are sparser. Gaps are real gaps.",
+            "Blank intervals have no usable samples. The ring does not record every metric in every epoch.",
             style = MaterialTheme.typography.bodySmall,
         )
     }
@@ -233,100 +217,6 @@ private fun SourcesCard(vm: MainViewModel) {
 }
 
 private const val RECENT_SPANS = 6
-
-/**
- * Detected nights, with the vitals measured during each.
- *
- * Labelled as an estimate throughout, because it is one: the ring reports no sleep of its own, so
- * these are inferred from stillness and a drop below the wearer's own awake heart rate.
- */
-@Composable
-private fun NightsCard(vm: MainViewModel) {
-    val nights by vm.nights.collectAsState()
-    val clock = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-    val day = remember { SimpleDateFormat("EEE d MMM", Locale.getDefault()) }
-
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Sleep (estimated)", style = MaterialTheme.typography.titleMedium)
-            if (nights.isEmpty()) {
-                Text(
-                    "No nights detected in this window. Sleep is inferred from stillness and a " +
-                        "drop in heart rate, so a night the ring was not worn leaves no trace.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                return@Column
-            }
-            val average = nights.sumOf { it.hours } / nights.size
-            Text("%.1f h average over %d night%s".format(average, nights.size, if (nights.size == 1) "" else "s"))
-            nights.forEach { night ->
-                val start = Date(night.startUnix * 1000)
-                val end = Date(night.endUnix * 1000)
-                Column {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            "${day.format(start)}  ·  ${vm.ringOf(night.ringId).shortName}",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        Text(
-                            "%.1f h · %s–%s".format(night.hours, clock.format(start), clock.format(end)),
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    }
-                    val detail = listOfNotNull(
-                        night.lowestHeartRate?.let { "low ${'$'}it bpm" },
-                        night.averageHeartRate?.let { "avg ${'$'}it bpm" },
-                        night.averageSpo2?.let { "SpO₂ ${'$'}it%" },
-                        night.averageHrv?.let { "HRV ${'$'}it ms" },
-                    ).joinToString(" · ")
-                    if (detail.isNotEmpty()) {
-                        Text(detail, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-            Text(
-                "No stages: the ring never sends a hypnogram, and Light/Deep/REM would be invented.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-    }
-}
-
-/**
- * Per-day skin temperature: the range, and a median that a single off-finger reading cannot skew.
- *
- * A table rather than a chart because the underlying sampling is clustered, not continuous — this
- * is the honest shape of the data, and it is the shape you actually watch a temperature in.
- */
-@Composable
-private fun DailyTemperature(states: List<DeviceStateEntity>) {
-    val worn = states.filter { it.skinTempA in 20.0..42.0 }
-    if (worn.isEmpty()) {
-        Text("No temperature readings in this window.", style = MaterialTheme.typography.bodySmall)
-        return
-    }
-    val format = remember { SimpleDateFormat("EEE d MMM", Locale.getDefault()) }
-    worn.groupBy { format.format(Date(it.recordedAt)) }
-        .entries
-        .sortedByDescending { it.value.first().recordedAt }
-        .forEach { (day, rows) ->
-            val values = rows.map { it.skinTempA }.sorted()
-            val median = values[values.size / 2]
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(day, style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    "%.1f–%.1f °C · median %.1f".format(values.first(), values.last(), median),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-        }
-}
 
 /** Project stored rows onto a chart series, dropping epochs where the field was not measured. */
 private inline fun List<EpochEntity>.points(

@@ -1,9 +1,10 @@
 package io.github.ringlink.data
 
 import io.github.ringlink.protocol.Descriptor
-import io.github.ringlink.protocol.EpochRecord
+import io.github.ringlink.protocol.HistoryPage
+import io.github.ringlink.protocol.PageReceipt
 import io.github.ringlink.protocol.RecordSink
-import io.github.ringlink.protocol.SportRecord
+import io.github.ringlink.protocol.RingClock
 import io.github.ringlink.weather.WeatherStore
 import kotlinx.coroutines.flow.Flow
 
@@ -138,44 +139,39 @@ class RingRepository(private val dao: RingDao) {
 
     private inner class RingSink(private val ringId: String) : RecordSink {
 
-        override suspend fun onEpochs(channel: Int, records: List<EpochRecord>) {
-            if (records.isEmpty()) return
-            dao.upsertEpochs(
-                records.map {
-                    EpochEntity(
-                        ringId = ringId,
-                        counter = it.counter,
-                        channel = channel,
-                        layout = it.layout.name,
-                        heartRate = it.heartRate,
-                        hrvRmssd = it.hrvRmssd,
-                        confidence = it.confidence,
-                        respiratoryRate = it.respiratoryRate,
-                        spo2 = it.spo2,
-                        motionSum = it.motion.sum(),
-                    )
-                },
-            )
-        }
-
-        override suspend fun onSport(records: List<SportRecord>) {
-            if (records.isEmpty()) return
-            dao.insertSport(
-                records.map {
-                    SportEntity(
-                        ringId = ringId,
-                        counter = it.counter,
-                        heartRate = it.heartRate,
-                        steps = it.steps,
-                    )
-                },
-            )
-        }
+        override suspend fun commitPage(page: HistoryPage): PageReceipt = dao.commitHistory(
+            raw = RawHistory.from(ringId, page),
+            epochs = page.epochs.map {
+                EpochEntity(
+                    ringId = ringId,
+                    counter = it.counter,
+                    channel = page.channel,
+                    layout = it.layout.name,
+                    heartRate = it.heartRate,
+                    hrvRmssd = it.hrvRmssd,
+                    confidence = it.confidence,
+                    respiratoryRate = it.respiratoryRate,
+                    spo2 = it.spo2,
+                    motionSum = it.motion.sum(),
+                )
+            },
+            sport = page.sport.map {
+                SportEntity(
+                    ringId = ringId,
+                    counter = it.counter,
+                    heartRate = it.heartRate,
+                    steps = it.steps,
+                )
+            },
+        )
 
         override suspend fun onDescriptor(descriptor: Descriptor) {
             recordDescriptor(ringId, descriptor, rssi = null)
         }
     }
+
+    suspend fun timelinesVerified(anchor: Long) =
+        dao.unverifiedTimelines(anchor, RingClock.CORROBORATED) == 0
 
     fun epochCount(): Flow<Int> = dao.epochCount()
     fun pendingExportCount(): Flow<Int> = dao.pendingExportCount()

@@ -2,14 +2,14 @@ package io.github.ringlink
 
 import android.util.Log
 
-/** Single logging tag so the whole app can be followed with `adb logcat -s RingLink`. */
+/** Release diagnostics are explicit, structured and redacted in the dashboard. */
 object L {
-    private const val TAG = "RingLink"
-
-    fun i(msg: String) = Log.i(TAG, msg)
-    fun d(msg: String) = Log.d(TAG, msg)
-    fun w(msg: String) = Log.w(TAG, msg)
-    fun e(msg: String, t: Throwable? = null) {
-        if (t == null) Log.e(TAG, msg) else Log.e(TAG, msg, t)
+    private fun trace(priority: Int, msg: String) {
+        if (BuildConfig.DEBUG) Log.println(priority, "RingLink", msg.replace(
+            Regex("(?i)(?:[a-f0-9]{2}:){5}[a-f0-9]{2}"), "[ring]"))
     }
+    fun i(msg: String) = trace(Log.INFO, msg)
+    fun d(msg: String) = trace(Log.DEBUG, msg)
+    fun w(msg: String) = trace(Log.WARN, msg)
+    fun e(msg: String, t: Throwable? = null) = trace(Log.ERROR, msg + (t?.javaClass?.simpleName ?: ""))
 }

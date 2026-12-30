@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import io.github.ringlink.protocol.PageReceipt
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -53,7 +54,7 @@ interface RingDao {
 
     /** Insert what is new, and merge the rest into the rows already there. */
     @Transaction
-    suspend fun upsertEpochs(rows: List<EpochEntity>) {
+    suspend fun upsertEpochs(rows: List<EpochEntity>): Int {
         val ids = insertEpochs(rows)
         rows.forEachIndexed { i, row ->
             if (ids.getOrNull(i) == -1L) {
@@ -67,6 +68,47 @@ interface RingDao {
                 )
             }
         }
+        return ids.count { it != -1L }
+    }
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertRaw(rows: List<RawHistory>): List<Long>
+
+    @Query("SELECT * FROM raw_history WHERE id > :after ORDER BY id LIMIT :limit")
+    suspend fun rawAfter(after: String, limit: Int): List<RawHistory>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM (SELECT ringId FROM epochs UNION SELECT ringId FROM sport) AS devices
+        WHERE NOT EXISTS (
+            SELECT 1 FROM raw_history AS h WHERE h.ringId = devices.ringId AND h.quarantine IS NULL
+            AND h.evidence = :verified AND h.recordAnchor = :anchor
+        )
+        """,
+    )
+    suspend fun unverifiedTimelines(anchor: Long, verified: String): Int
+
+    @Query(
+        """
+        SELECT (SELECT COUNT(*) FROM epochs WHERE ringId = :ringId AND exportedAt IS NULL)
+             + (SELECT COUNT(*) FROM sport WHERE ringId = :ringId AND exportedAt IS NULL)
+        """,
+    )
+    suspend fun pendingCountForRing(ringId: String): Int
+
+    /** The caller can ACK only after Room returns from this outer transaction. */
+    @Transaction
+    suspend fun commitHistory(
+        raw: RawHistory,
+        epochs: List<EpochEntity>,
+        sport: List<SportEntity>,
+    ): PageReceipt {
+        val replay = insertRaw(listOf(raw)).single() == -1L
+        // Always retry the merge. Backups may contain a raw page that arrived mid-backup,
+        // after the corresponding table had already been copied.
+        val addedEpochs = if (epochs.isEmpty()) 0 else upsertEpochs(epochs)
+        val addedSport = if (sport.isEmpty()) 0 else insertSport(sport).count { it != -1L }
+        return PageReceipt(replay, addedEpochs, addedSport)
     }
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -116,6 +158,8 @@ interface RingDao {
 
     @Query("SELECT * FROM device_state WHERE ringId = :ringId ORDER BY recordedAt DESC LIMIT 1")
     suspend fun latestDeviceStateNow(ringId: String): DeviceStateEntity?
+    @Query("SELECT * FROM device_state WHERE ringId = :ringId AND recordedAt >= :start AND recordedAt < :end ORDER BY recordedAt")
+    suspend fun bridgeStates(ringId: String, start: Long, end: Long): List<DeviceStateEntity>
 
     @Query("SELECT * FROM epochs WHERE counter BETWEEN :from AND :to ORDER BY counter")
     suspend fun epochsBetween(from: Long, to: Long): List<EpochEntity>

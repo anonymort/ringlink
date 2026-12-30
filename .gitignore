@@ -12,4 +12,7 @@ app/build/
 *.class
 *.jks
 *.keystore
-!app/release.keystore
+.codex/
+*.p12
+.kotlin/
+*.pem

@@ -254,7 +254,7 @@ class RingClockTest {
     @Test fun `calibration happens once, not on every sync`() {
         val clock = RingClock()
         val now = 1_787_794_967L
-        assertTrue(clock.calibrate(now - (RingClock.DEFAULT_EPOCH + 3600L), now))
+        assertTrue(clock.calibrate(now - RingClock.DEFAULT_EPOCH - 150L, now))
         assertTrue(clock.isCalibrated())
         val settled = clock.epoch()
         assertFalse(clock.calibrate(now - (RingClock.DEFAULT_EPOCH + 7200L), now))
@@ -267,21 +267,46 @@ class RingClockTest {
         assertEquals(now, clock.toUnixSeconds(clock.cursorForNow(now)))
     }
 
-    @Test fun `calibration corrects a whole-hour anchor error`() {
+    @Test fun `a stale first record is not calibration evidence`() {
         val clock = RingClock()
         val now = 1_787_378_188L
-        // Ring counters are consistent with an anchor 4 hours later than the default.
         val counter = now - (RingClock.DEFAULT_EPOCH + 4 * 3600L)
-        assertTrue(clock.calibrate(counter, now))
-        assertEquals(RingClock.DEFAULT_EPOCH + 4 * 3600L, clock.epoch())
-        assertEquals(now, clock.toUnixSeconds(counter))
+        assertFalse(clock.calibrate(counter, now))
+        assertFalse(clock.isCalibrated())
+        assertEquals(RingClock.DEFAULT_EPOCH, clock.epoch())
+    }
+
+    @Test fun `alternate record anchor does not move the sync cursor or a second ring`() {
+        val first = RingClock()
+        val second = RingClock(RingClock.ALTERNATE_EPOCH)
+        val now = 1_787_378_188L
+        val counter = second.recordCounterForNow(now) - 150L
+        assertFalse(first.calibrate(counter, now))
+        assertTrue(second.calibrate(counter, now))
+        assertEquals(first.cursorForNow(now), second.cursorForNow(now))
+        val rebooted = RingClock(second.epoch(), second.isCalibrated())
+        assertEquals(now - 150L, rebooted.toUnixSeconds(counter))
+        assertFalse(rebooted.calibrate(counter + 14_400L, now))
+        assertEquals(second.epoch(), rebooted.epoch())
+    }
+
+    @Test fun `UTC counters preserve elapsed time across UK daylight saving transitions`() {
+        val london = java.time.ZoneId.of("Europe/London")
+        val clock = RingClock()
+        listOf("2026-03-29T00:59:00Z", "2026-10-25T00:59:00Z").forEach { time ->
+            val start = java.time.Instant.parse(time)
+            val counter = clock.recordCounterForNow(start.epochSecond)
+            val end = java.time.Instant.ofEpochMilli(clock.toEpochMillis(counter + 150))
+            assertTrue(start.atZone(london).offset != end.atZone(london).offset)
+            assertEquals(150L, java.time.Duration.between(start, end).seconds)
+        }
     }
 
     @Test fun `small skew does not move the anchor`() {
         val clock = RingClock()
         val now = 1_787_378_188L
         val counter = clock.cursorForNow(now) - 120  // two minutes stale
-        assertFalse(clock.calibrate(counter, now))
+        assertTrue(clock.calibrate(counter, now))
         assertEquals(RingClock.DEFAULT_EPOCH, clock.epoch())
     }
 

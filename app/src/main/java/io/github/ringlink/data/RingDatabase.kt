@@ -10,12 +10,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         EpochEntity::class,
+        RawHistory::class,
         SportEntity::class,
         DeviceStateEntity::class,
         StepQuarterEntity::class,
         WeatherHourEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class RingDatabase : RoomDatabase() {
@@ -35,9 +36,29 @@ abstract class RingDatabase : RoomDatabase() {
                 MIGRATION_3_4,
                 migrateToStepQuarters(Settings(context)),
                 migrateToWear(Settings(context)),
+                MIGRATION_6_7,
             )
                 .build()
                 .also { instance = it }
+        }
+
+        // Additive only. Do not manufacture raw frames or sub-minute motion from old sums.
+        internal val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS raw_history (
+                        id TEXT NOT NULL PRIMARY KEY, ringId TEXT NOT NULL,
+                        channel INTEGER NOT NULL, opcode INTEGER NOT NULL, firstCounter INTEGER,
+                        receivedAt INTEGER NOT NULL, firmware TEXT, decoder INTEGER NOT NULL,
+                        recordAnchor INTEGER NOT NULL, cursorAnchor INTEGER NOT NULL,
+                        evidence TEXT NOT NULL, quarantine TEXT, payload BLOB NOT NULL, motion30s BLOB NOT NULL
+                    )""",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_raw_history_ringId_evidence_recordAnchor " +
+                        "ON raw_history (ringId, evidence, recordAnchor)",
+                )
+            }
         }
 
         /**

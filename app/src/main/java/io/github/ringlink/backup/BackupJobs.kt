@@ -76,6 +76,7 @@ object BackupJobs {
             val out = openForWrite(resolver, uri) ?: throw BackupException("Could not open the file for writing.")
             overwriting = true
             out.use { o -> staged.file.inputStream().use { it.copyTo(o) } }
+            check(resolver.openInputStream(uri)?.use(::sha256) == staged.file.inputStream().use(::sha256)) { "Saved copy did not verify" }
         } catch (t: Throwable) {
             if (startedEmpty || overwriting) runCatching { DocumentsContract.deleteDocument(resolver, uri) }
             throw t
@@ -100,13 +101,24 @@ object BackupJobs {
     }.getOrNull()
 
     /** Check a backup before anything is touched, and show what it holds. */
-    fun openRestore(context: Context, uri: Uri) = run("Checking the backup…") {
+    fun openRestore(context: Context, uri: Uri, legacy: Boolean = false, passphrase: String = "") = run("Checking the backup…") {
         val app = context.applicationContext
         closePending()
-        val file = app.contentResolver.openInputStream(uri)?.let { BackupFile.open(app, it) }
+        val file = app.contentResolver.openInputStream(uri)?.use { src ->
+            if (legacy) BackupFile.open(app, src) else {
+                val password = if (passphrase.isEmpty()) RecoveryKey.read(app) else passphrase.toCharArray()
+                val tmp = File.createTempFile("check-", ".zip", BackupFile.stagingDir(app))
+                try {
+                    tmp.outputStream().use { SecureArchive.transfer(src, it, password, false) }
+                    BackupFile.open(app, tmp.inputStream())
+                } catch (e: java.security.GeneralSecurityException) {
+                    throw BackupException("Incorrect passphrase or damaged backup.")
+                } finally { tmp.delete(); password.fill('\u0000') }
+            }
+        }
             ?: throw BackupException("Could not open the file.")
         val problems = try {
-            file.problems()
+            Restorer(app).problems(file)
         } catch (t: Throwable) {
             file.close()
             throw t
@@ -136,6 +148,9 @@ object BackupJobs {
     fun confirmRestore(context: Context) {
         val file = pendingFile ?: return
         val app = context.applicationContext
+        io.github.ringlink.data.CollectionPolicy(app).allow(false)
+        io.github.ringlink.data.Settings(app).exportToHealthConnect = false
+        RingService.applyPolicy(app)
         val settings = BackupSettings(app)
         // Set before waiting for the lock, so a process that dies while the restore is still queued
         // behind another job is reported too — the screen already said "Restoring".
@@ -143,22 +158,13 @@ object BackupJobs {
         _state.update { it.copy(pending = null) }
         run("Restoring… keep RingLink open until this finishes.") {
             val report = try {
+                io.github.ringlink.bridge.Scopes.revoke(app)
                 Restorer(app).restore(file)
             } finally {
                 // Cleared whether it finished or failed: the marker means only "the process died
                 // during it". A failure is reported where it happens, with its real reason.
                 settings.restoreStartedAt = 0
                 closePending()
-            }
-            // Side effects after the report, so they cannot turn a finished restore into a "failure".
-            // Restored rows reach Health Connect on their own; sleep, steps and temperature are
-            // recomputed over windows, so they need the whole history written explicitly.
-            if (report.epochsAdded > 0 || report.readingsAdded > 0) {
-                runCatching { RingService.start(app, RingService.ACTION_EXPORT_HISTORY) }
-                    .onFailure { L.w("could not start the history export after restore: ${it.message}") }
-            } else {
-                runCatching { RingService.start(app, RingService.ACTION_SYNC) }
-                    .onFailure { L.w("could not start sync after restore: ${it.message}") }
             }
             buildString {
                 append("Restored: ${report.epochsAdded} epochs and ${report.readingsAdded} readings added")

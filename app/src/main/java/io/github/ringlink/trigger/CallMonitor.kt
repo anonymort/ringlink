@@ -12,9 +12,7 @@ import java.util.concurrent.Executor
  * Reports when the phone starts and stops ringing.
  *
  * Uses TelephonyCallback on Android 12+ (PhoneStateListener is deprecated there) and falls back on
- * older releases. Both are fed by the same framework dispatch an Xposed hook would intercept, so a
- * plain app with READ_PHONE_STATE sees incoming calls just as reliably — including self-managed
- * VoIP calls, for which only the caller's number is withheld.
+ * older releases. Only observe call state. Availability depends on the telephony provider.
  */
 @SuppressLint("MissingPermission")
 class CallMonitor(
@@ -47,14 +45,14 @@ class CallMonitor(
 
     fun stop() {
         val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
-        when (val cb = callback) {
-            is TelephonyCallback -> if (Build.VERSION.SDK_INT >= 31) {
-                runCatching { tm.unregisterTelephonyCallback(cb) }
-            }
-            is PhoneStateListener -> @Suppress("DEPRECATION") runCatching {
-                tm.listen(cb, PhoneStateListener.LISTEN_NONE)
-            }
+        val cb = callback
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (cb is TelephonyCallback) runCatching { tm.unregisterTelephonyCallback(cb) }
+        } else {
+            @Suppress("DEPRECATION")
+            if (cb is PhoneStateListener) runCatching { tm.listen(cb, PhoneStateListener.LISTEN_NONE) }
         }
+        ringing = false
         callback = null
     }
 

@@ -3,7 +3,7 @@ package io.github.ringlink.ble
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import io.github.ringlink.data.Settings
+import io.github.ringlink.data.CollectionPolicy
 
 /**
  * Reconnects to the ring after a reboot.
@@ -14,7 +14,7 @@ import io.github.ringlink.data.Settings
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        if (Settings(context).rings.isEmpty()) return
+        if (!CollectionPolicy(context).canConnect()) return
         RingService.start(context)
     }
 }

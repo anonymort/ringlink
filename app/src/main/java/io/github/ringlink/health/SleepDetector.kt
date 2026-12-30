@@ -55,7 +55,7 @@ object SleepDetector {
     private const val MIN_SESSION_SECONDS = 90 * 60L
 
     fun detect(epochs: List<SleepInput>): List<SleepPeriod> {
-        val usable = epochs.filter { it.heartRate != null }.sortedBy { it.counter }
+        val usable = epochs.filter { (it.heartRate ?: 0) in 30..250 }.distinctBy { it.counter }.sortedBy { it.counter }
         if (usable.size < MIN_EPOCHS) return emptyList()
 
         // Baselines are computed once per hour rather than once per epoch. Recomputing per epoch
@@ -76,7 +76,14 @@ object SleepDetector {
         val runs = ArrayList<SleepPeriod>()
         var start: Long? = null
         var last = 0L
+        var previous: Long? = null
         for ((counter, sleeping) in asleep) {
+            // Missing epochs are unknown time. Never bridge a long recording gap as sleep.
+            if (start != null && counter - (previous ?: counter) > 3 * EPOCH_SECONDS) {
+                runs += SleepPeriod(start, last + EPOCH_SECONDS)
+                start = null
+            }
+            previous = counter
             if (sleeping) {
                 if (start == null) start = counter
                 last = counter

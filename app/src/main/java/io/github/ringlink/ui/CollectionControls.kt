@@ -1,0 +1,158 @@
+package io.github.ringlink.ui
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import io.github.ringlink.BuildConfig
+import io.github.ringlink.backup.RecoveryKey
+import io.github.ringlink.ble.RingService
+import io.github.ringlink.data.CollectionPolicy
+import io.github.ringlink.data.Settings
+import kotlinx.coroutines.*
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.text.DateFormat
+import java.util.Date
+
+@Composable
+internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiState, grant: () -> Unit) {
+    val c = LocalContext.current
+    val policy = remember { CollectionPolicy(c) }
+    val settings = remember { Settings(c) }
+    var dialog by remember { mutableStateOf(false) }
+    var edit by remember { mutableStateOf(false) }
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { while (true) { delay(15_000); tick++ } }
+    fun changed() { tick++; RingService.applyPolicy(c); vm.refresh() }
+    val window = remember(tick, ui.rings) { policy.protectedTime() }
+    val bt = Build.VERSION.SDK_INT < 31 || c.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+    val hold = window.active(ZonedDateTime.now())
+    val active = policy.canConnect()
+    val title = when {
+        !bt -> "Set up Bluetooth"
+        !active -> "Collection paused"
+        hold -> "Sleep protection"
+        state.syncing -> "Saving history"
+        else -> "Standalone collection"
+    }
+    SectionCard(title) {
+        if (!active) {
+            Text("Sync in RingConn first. Keep your pairing. In Settings → Apps → RingConn, deny Nearby devices and force stop the app before starting here.")
+            if (ui.rings.isEmpty()) Text("Select your paired ring below. Adding it does not start collection.")
+        }
+        if (!bt || ui.rings.isEmpty()) Button(onClick = grant) { Text("Grant nearby devices and alerts") }
+        if (active) {
+            Button(onClick = { policy.allow(false); changed() }) { Text("Pause and disconnect") }
+            if (!hold && RingService.instance == null) Text("Service stopped. Tap Connect to resume.")
+        } else if (bt && ui.rings.isNotEmpty()) {
+            Button(onClick = { dialog = true }) { Text("Review and start") }
+        }
+        if (hold) Text("History, measurements and alerts are on hold. Cached readings may be old.")
+        val next = window.nextChange(ZonedDateTime.now())
+        Text(if (window.manual) "Manual hold until released" else
+            next?.let { (if (hold) "Protection ends " else "Protection starts ") +
+                it.format(DateTimeFormatter.ofPattern("EEE HH:mm z")) } ?: "No automatic hold")
+        ToggleRow("Manual sleep hold", window.manual) { policy.manual(it); changed() }
+        TextButton(onClick = { edit = !edit }) { Text("Sleep schedule and battery") }
+        if (edit) {
+            Text("Local time. Equal hours turn off the recurring hold.")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = { settings.quietFromHour = 23; settings.quietToHour = 9; changed() }) { Text("Normal") }
+                OutlinedButton(onClick = { settings.quietFromHour = 9; settings.quietToHour = 17; changed() }) { Text("Night shift") }
+            }
+            StepChoice("From", "%02d:00".format(window.from)) { settings.quietFromHour = (window.from + it + 24) % 24; changed() }
+            StepChoice("Until", "%02d:00".format(window.to)) { settings.quietToHour = (window.to + it + 24) % 24; changed() }
+            StepChoice("Sync every", "${policy.intervalMs()/3600000} h") { policy.hours((policy.intervalMs()/3600000).toInt() + it); changed() }
+            ToggleRow("Cache for 2 min instead of 1", policy.statusGapMs() == 120000L) { policy.economy(it); changed() }
+            Text("For missed background updates, select Battery → Unrestricted and add RingLink to Never sleeping apps if available. This may use more battery. Leave global power controls on.")
+            TextButton(onClick = { c.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${c.packageName}"))) }) { Text("Open app settings") }
+            Text("Returning to RingConn? Back up here, pause, deny RingLink Nearby devices and force stop it. Restore RingConn access. Transferred records may never reappear there.")
+            Text("Notifications alone are disabled until this firmware is proven to preserve the official history.")
+        }
+    }
+    if (dialog) AlertDialog(onDismissRequest = { dialog = false },
+        title = { Text("Use RingLink as your only collector?") },
+        text = { Text("Starting can immediately remove history from the ring. The official app may miss it permanently. Confirm that you have finished the official sync, stopped RingConn and selected the intended rings. This experimental build needs a daytime test first.") },
+        confirmButton = { TextButton(onClick = { dialog = false; policy.allow(true); changed() }) { Text("Start standalone") } },
+        dismissButton = { TextButton(onClick = { dialog = false }) { Text("Cancel") } })
+}
+
+@Composable
+internal fun StepChoice(title: String, value: String, adjust: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f))
+        TextButton(onClick = { adjust(-1) }) { Text("−") }
+        Text(value)
+        TextButton(onClick = { adjust(1) }) { Text("+") }
+    }
+}
+
+@Composable
+internal fun Diagnostics(state: RingService.State, vm: MainViewModel) {
+    val c = LocalContext.current
+    val verified by produceState(false, state.lastSyncAt, state.syncing) {
+        value = withContext(Dispatchers.IO) { vm.verified() }
+    }
+    val oneUi = runCatching { Build.VERSION::class.java.getField("SEM_PLATFORM_INT").getInt(null) }
+        .getOrNull()?.let { "${(it - 90000) / 10000}.${it / 100 % 100}" } ?: "check About phone"
+    val report = buildString {
+        appendLine("RingLink ${BuildConfig.VERSION_NAME} · ${Build.MODEL}")
+        appendLine("Android ${Build.VERSION.RELEASE} · One UI $oneUi")
+        appendLine(if (verified) "Clock verified" else "Record times provisional")
+        state.rings.forEachIndexed { index, r ->
+            appendLine("Ring ${index + 1} · ${r.phase.name} · firmware ${r.info?.firmware?.takeIf { it.matches(Regex("[A-Za-z0-9.-]{1,20}")) } ?: "unknown"}")
+            appendLine(r.sync.summary())
+            r.recovery?.let { appendLine(it) }
+            appendLine(r.metrics.summary())
+        }
+    }
+    SectionCard("Connection diagnostics") {
+        Text(report, style = MaterialTheme.typography.bodySmall)
+        state.rings.forEach { r ->
+            fun time(ms: Long) = if (ms <= 0) "–" else DateFormat.getDateTimeInstance().format(Date(ms))
+            Text("Connected ${time(r.sync.connectedAt)}\nAttempt ${time(r.sync.attemptedAt)}\nSuccess ${time(r.sync.successAt)}\nLatest sample ${time(r.sync.newestAt)}", style = MaterialTheme.typography.bodySmall)
+        }
+        TextButton(onClick = {
+            c.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report), "Share preview above"))
+        }) { Text("Share diagnostics without dates") }
+    }
+}
+
+@Composable
+internal fun KeyControls(restore: (Boolean, String) -> Unit) {
+    val c = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pass by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var msg by remember { mutableStateOf("") }
+    var configuring by remember { mutableStateOf(!RecoveryKey.configured(c)) }
+    Text("Encrypted backups need a passphrase of 14 or more characters. Save it separately. Changing it will not unlock older backups.")
+    ToggleRow("Set or change passphrase", configuring) { configuring = it }
+    OutlinedTextField(pass, { pass = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
+        label = { Text(if (configuring) "Passphrase" else "Restore password, blank uses saved") })
+    if (configuring) {
+        OutlinedTextField(confirm, { confirm = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(), label = { Text("Repeat passphrase") })
+        Button(enabled = pass.length >= 14 && pass == confirm, onClick = {
+            val value = pass
+            scope.launch {
+                msg = runCatching { withContext(Dispatchers.IO) { RecoveryKey.save(c, value) }
+                    pass = ""; confirm = ""; configuring = false; "Protected on this device" }.getOrDefault("Could not save securely")
+            }
+        }) { Text("Save with Android Keystore") }
+    }
+    if (msg.isNotBlank()) Text(msg)
+    TextButton(onClick = { restore(false, pass); pass = ""; confirm = "" }) { Text("Open encrypted backup") }
+    TextButton(onClick = { restore(true, "") }) { Text("Import a trusted legacy ZIP") }
+}

@@ -10,7 +10,7 @@ import java.util.TimeZone
  *
  * Automatic backups land in a folder the user chose, which may hold anything else at all. So only
  * files whose names match this app's exact pattern are ever considered for deletion — a near miss
- * such as "ringlink-backup-old.zip", or the same name with " (1)" added by a file manager, is left
+ * such as "ringlink-backup-old.rlb", or the same name with " (1)" added by a file manager, is left
  * alone.
  *
  * Names carry UTC time with a trailing Z, so that sorting them as text sorts them in time even
@@ -22,9 +22,9 @@ import java.util.TimeZone
  */
 object BackupRotation {
 
-    private val PATTERN = Regex("""^ringlink-backup-\d{8}-\d{6}Z\.zip$""")
-    /** A trailing ".zip" is tolerated: some providers append the type's extension to any name. */
-    private val PARTIAL = Regex("""^ringlink-backup-\d{8}-\d{6}Z\.zip\.partial(\.zip)?$""")
+    private val PATTERN = Regex("""^ringlink-backup-\d{8}-\d{6}Z\.rlb$""")
+    /** A trailing ".rlb" is tolerated: some providers append the type's extension to any name. */
+    private val PARTIAL = Regex("""^ringlink-backup-\d{8}-\d{6}Z\.rlb\.partial(\.rlb)?$""")
 
     /** Manual backups are named apart, so rotation in a shared folder never counts or removes them. */
     private const val MANUAL_PREFIX = "ringlink-manual-"
@@ -32,11 +32,11 @@ object BackupRotation {
     private fun stamp(millis: Long): String =
         SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(millis)) + "Z"
 
-    fun nameFor(millis: Long): String = "ringlink-backup-${stamp(millis)}.zip"
+    fun nameFor(millis: Long): String = "ringlink-backup-${stamp(millis)}.rlb"
 
     fun partialName(millis: Long): String = nameFor(millis) + ".partial"
 
-    fun manualNameFor(millis: Long): String = "$MANUAL_PREFIX${stamp(millis)}.zip"
+    fun manualNameFor(millis: Long): String = "$MANUAL_PREFIX${stamp(millis)}.rlb"
 
     fun isOurs(name: String): Boolean = PATTERN.matches(name)
 

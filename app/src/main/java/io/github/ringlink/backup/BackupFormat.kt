@@ -4,7 +4,9 @@ import io.github.ringlink.data.DeviceStateEntity
 import io.github.ringlink.data.WeatherHourEntity
 import io.github.ringlink.data.EpochEntity
 import io.github.ringlink.data.SportEntity
+import io.github.ringlink.data.RawHistory
 import org.json.JSONObject
+import java.util.Base64
 
 /**
  * The backup file, described.
@@ -21,8 +23,9 @@ import org.json.JSONObject
 object BackupFormat {
 
     /** Bumped only when an older app could no longer read what a newer one writes. */
-    const val VERSION = 1
+    const val VERSION = 2
 
+    const val HISTORY = "raw_history.jsonl"
     const val MANIFEST = "manifest.json"
     const val SETTINGS = "settings.json"
     const val EPOCHS = "epochs.jsonl"
@@ -41,6 +44,50 @@ object BackupFormat {
     // `exportedAt` is deliberately not carried. Whether a row has reached Health Connect is a
     // fact about one phone; restored somewhere new, it has not, and writing it again is harmless
     // because Health Connect replaces records by their id.
+
+    fun encode(row: RawHistory): String = JSONObject()
+        .put("id", row.id)
+        .put("ring", row.ringId)
+        .put("channel", row.channel)
+        .put("opcode", row.opcode)
+        .putOpt("firstCounter", row.firstCounter)
+        .put("receivedAt", row.receivedAt)
+        .putOpt("firmware", row.firmware)
+        .put("decoder", row.decoder)
+        .put("recordAnchor", row.recordAnchor)
+        .put("cursorAnchor", row.cursorAnchor)
+        .put("evidence", row.evidence)
+        .putOpt("quarantine", row.quarantine)
+        .put("bytes", Base64.getEncoder().encodeToString(row.payload))
+        .put("motion30s", Base64.getEncoder().encodeToString(row.motion30s))
+        .toString()
+
+    fun decodeRaw(line: String): RawHistory = JSONObject(line).run {
+        val ring = getString("ring")
+        val channel = getInt("channel")
+        val payload = Base64.getDecoder().decode(getString("bytes"))
+        val motion = Base64.getDecoder().decode(getString("motion30s"))
+        val id = RawHistory.key(ring, channel, payload)
+        require(channel in 0..255 && id == getString("id"))
+        require(payload.isNotEmpty() && (payload[0].toInt() and 0xff) == getInt("opcode"))
+        require(motion.size % 5 == 0 && motion.size <= payload.size)
+        RawHistory(
+            id = id,
+            ringId = ring,
+            channel = channel,
+            opcode = getInt("opcode"),
+            firstCounter = if (isNull("firstCounter")) null else getLong("firstCounter"),
+            receivedAt = getLong("receivedAt"),
+            firmware = if (isNull("firmware")) null else getString("firmware"),
+            decoder = getInt("decoder"),
+            recordAnchor = getLong("recordAnchor"),
+            cursorAnchor = getLong("cursorAnchor"),
+            evidence = getString("evidence"),
+            quarantine = if (isNull("quarantine")) null else getString("quarantine"),
+            payload = payload,
+            motion30s = motion,
+        )
+    }
 
     fun encode(e: EpochEntity): String = JSONObject()
         .put("ring", e.ringId)

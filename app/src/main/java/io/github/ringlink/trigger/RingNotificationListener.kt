@@ -7,17 +7,7 @@ import io.github.ringlink.L
 import io.github.ringlink.ble.RingService
 import io.github.ringlink.data.Settings
 
-/**
- * Buzzes the ring when a notification arrives.
- *
- * This is the ordinary, user-granted notification-access API — no root and no Xposed. The system
- * binds it at foreground-service priority and re-binds after boot, unlock and package changes, so
- * delivery is not subject to Doze or background limits.
- *
- * Filtering here is deliberately permissive. Suppressing a notification the user wanted to feel is
- * invisible — it looks like the ring is broken — whereas one buzz too many is merely mild. So the
- * rules below drop only things that are definitely not alerts.
- */
+/** Only allowlisted apps trigger alerts. Ignore message text and never replay stale events. */
 class RingNotificationListener : NotificationListenerService() {
 
     private lateinit var settings: Settings
@@ -37,24 +27,16 @@ class RingNotificationListener : NotificationListenerService() {
         runCatching { requestRebind(RingService.listenerComponent(this)) }
     }
 
-    /**
-     * Notifications already seen, by their key, with a signature of what they said.
-     *
-     * Android re-posts a notification whenever anything about it changes — a progress bar ticking,
-     * a chat being marked read, a group being rebuilt. Those are the same notification arriving
-     * again, not news, and buzzing for them is most of why the ring ran on in long series.
-     */
     private val seen = LinkedHashMap<String, Int>()
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (!settings.buzzOnNotifications) return
+        if (sbn.packageName !in getSharedPreferences("haptics", 0).getStringSet("packages", emptySet()).orEmpty()) return
+        if (System.currentTimeMillis() - sbn.postTime !in 0L..15000L) return
         if (!shouldBuzz(sbn)) return
         if (!isNew(sbn)) return
 
-        // The de-duplication key: a chat app's group, else the package. How many buzzes a burst is
-        // worth is decided in the service, which is the only place that learns whether the ring
-        // actually took one — deciding it here would let a buzz that never arrived spend the budget.
-        val key = sbn.notification.group ?: sbn.packageName
+        val key = sbn.packageName
         runCatching { RingService.buzzFor(this, key) }
             .onFailure { L.e("could not request buzz", it) }
     }
@@ -63,13 +45,6 @@ class RingNotificationListener : NotificationListenerService() {
         synchronized(seen) { seen.remove(sbn.key) }
     }
 
-    /**
-     * Whether this posting carries something the wearer has not already been told.
-     *
-     * A notification counts as new when its key is unseen, or when its content has actually changed
-     * — a further message in the same conversation, say. Everything else is the same notification
-     * being re-posted.
-     */
     private fun isNew(sbn: StatusBarNotification): Boolean {
         val signature = signatureOf(sbn)
         synchronized(seen) {
@@ -82,30 +57,8 @@ class RingNotificationListener : NotificationListenerService() {
         return true
     }
 
-    /**
-     * What a notification is saying, as a number — so a re-post of the same thing can be recognised.
-     *
-     * Built from the content and deliberately NOT from `when`. That field is supposed to be when
-     * the event happened, but plenty of apps set it to the current time on every post, so including
-     * it made every re-post look like news — which is exactly the running series of buzzes this was
-     * meant to stop.
-     *
-     * The cost is that an app posting word-for-word identical text twice buzzes once. For
-     * messaging-style notifications that cannot happen, because the conversation length moves; for
-     * the rest, one missed buzz is a far smaller problem than buzzing at every repaint.
-     */
-    private fun signatureOf(sbn: StatusBarNotification): Int {
-        val n = sbn.notification
-        val extras = runCatching { n.extras }.getOrNull()
-        return listOf(
-            n.number,
-            extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
-            extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString(),
-            extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString(),
-            // Messaging apps put the conversation in here; its length moves with each new message.
-            extras?.getParcelableArray(Notification.EXTRA_MESSAGES)?.size,
-        ).hashCode()
-    }
+    private fun signatureOf(sbn: StatusBarNotification): Int =
+        (sbn.notification.number to sbn.notification.`when`).hashCode()
 
     private companion object {
         /** Bounded: a phone sees a great many notifications over a long uptime. */

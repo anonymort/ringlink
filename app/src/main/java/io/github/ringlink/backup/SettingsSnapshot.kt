@@ -3,6 +3,7 @@ package io.github.ringlink.backup
 import android.content.Context
 import io.github.ringlink.data.Ring
 import io.github.ringlink.data.Settings
+import io.github.ringlink.protocol.RingClock
 import io.github.ringlink.watch.WatchSettings
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,7 +18,7 @@ import org.json.JSONObject
  */
 object SettingsSnapshot {
 
-    private val FILES = listOf(Settings.FILE, WatchSettings.FILE)
+    private val FILES = listOf(Settings.FILE, WatchSettings.FILE, "sleep-edits")
 
     /** Keys never carried, by prefs file; a trailing '*' matches a prefix. */
     private val EXCLUDED = mapOf(
@@ -25,6 +26,8 @@ object SettingsSnapshot {
         // preference.
         Settings.FILE to listOf(
             Settings.KEY_LAST_SYNC,
+            Settings.KEY_EXPORT_HC, Settings.KEY_BUZZ_CALLS, Settings.KEY_BUZZ_NOTIF,
+            Settings.KEY_EPOCH_DONE,
             Settings.KEY_WARNED + "*",
             Settings.KEY_TEMP_HOURLY,
             Settings.KEY_STEPS_PENDING,
@@ -59,6 +62,29 @@ object SettingsSnapshot {
         return out
     }
 
+    /** Earlier versions could save an arbitrary whole-hour shift. Never import one silently. */
+    internal fun recordAnchor(snapshot: JSONObject): Long {
+        if (!snapshot.has(Settings.FILE)) return RingClock.DEFAULT_EPOCH
+        val main = snapshot.getJSONObject(Settings.FILE)
+        if (!main.has(Settings.KEY_EPOCH)) return RingClock.DEFAULT_EPOCH
+        val encoded = main.getJSONObject(Settings.KEY_EPOCH)
+        val value = encoded.get("v")
+        if (encoded.optString("t") != "l" || (value !is Int && value !is Long)) {
+            throw BackupException("The backup has an invalid record time origin. No data was imported.")
+        }
+        val anchor = encoded.getLong("v")
+        if (anchor != RingClock.DEFAULT_EPOCH && anchor != RingClock.ALTERNATE_EPOCH) {
+            throw BackupException("Unsupported record time origin. Keep the original backup and check its timestamps before conversion.")
+        }
+        return anchor
+    }
+
+    internal fun checkMerge(incoming: Long, local: Long, hasLocalData: Boolean) {
+        if (hasLocalData && incoming != local) {
+            throw BackupException("These records use a different time origin. Restore to an empty installation instead of merging.")
+        }
+    }
+
     /** What applying a backup's settings did, for the report. */
     data class Applied(val replacedAll: Boolean, val ringsAdded: List<String>)
 
@@ -70,16 +96,21 @@ object SettingsSnapshot {
      * added: restoring an old backup must not quietly undo choices made since.
      */
     fun apply(context: Context, snapshot: JSONObject): Applied {
+        val anchor = recordAnchor(snapshot)
         val settings = Settings(context)
         val current = settings.rings
+        checkMerge(anchor, settings.epochAnchor, current.isNotEmpty())
         val backedUp = ringsIn(snapshot)
 
         if (current.isEmpty()) {
             for (file in FILES) {
-                val values = snapshot.optJSONObject(file) ?: continue
+                val values = snapshot.optJSONObject(file) ?: if (file == Settings.FILE) JSONObject() else continue
                 val editor = context.getSharedPreferences(file, Context.MODE_PRIVATE).edit()
                 values.keys().forEach { key ->
                     if (!excluded(file, key)) decodeInto(editor, key, values.getJSONObject(key))
+                }
+                if (file == Settings.FILE) {
+                    editor.putLong(Settings.KEY_EPOCH, anchor).putBoolean(Settings.KEY_EPOCH_DONE, false)
                 }
                 editor.apply()
             }

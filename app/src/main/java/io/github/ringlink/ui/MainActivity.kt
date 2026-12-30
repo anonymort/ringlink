@@ -41,7 +41,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import androidx.health.connect.client.PermissionController
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalContext
+import io.github.ringlink.health.HealthControls
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.ringlink.health.HealthExporter
 import io.github.ringlink.ble.RingService
@@ -56,7 +58,13 @@ import java.util.Date
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { RingLinkApp() } }
+        setContent {
+            val dark = androidx.compose.foundation.isSystemInDarkTheme()
+            val palette = if (Build.VERSION.SDK_INT >= 31) {
+                if (dark) androidx.compose.material3.dynamicDarkColorScheme(this) else androidx.compose.material3.dynamicLightColorScheme(this)
+            } else if (dark) androidx.compose.material3.darkColorScheme() else androidx.compose.material3.lightColorScheme()
+            MaterialTheme(colorScheme = palette) { RingLinkApp() }
+        }
     }
 
     /** Someone has just looked: what they see should be current. */
@@ -79,12 +87,15 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
     // Storage Access Framework: the user picks where the file goes, so the app needs no storage
     // permission and the export lands somewhere they chose rather than in private app storage.
     val backupTo = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/zip"),
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri -> uri?.let { vm.backupTo(it) } }
     // Some providers report a zip as octet-stream, so offer everything and let the check decide.
+    var restorePass by remember { mutableStateOf("") }
+    var legacy by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     val restoreFrom = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
-    ) { uri -> uri?.let { vm.openRestore(it) } }
+    ) { uri -> uri?.let { BackupJobs.openRestore(context, it, legacy, restorePass) }; restorePass = ""; legacy = false }
     val backupFolder = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri -> uri?.let { vm.chooseBackupFolder(it) } }
@@ -93,13 +104,10 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
         ActivityResultContracts.CreateDocument("text/csv"),
     ) { uri -> uri?.let { vm.exportCsv(it) } }
 
-    val healthPermissions = rememberLauncherForActivityResult(
-        PermissionController.createRequestPermissionResultContract(),
-    ) { vm.refresh() }
-
+    LaunchedEffect(service.lastSyncAt, BackupJobs.state.collectAsState().value.message) { vm.refresh() }
     var tab by remember { mutableIntStateOf(0) }
 
-    Scaffold(topBar = { TopAppBar(title = { Text("RingLink") }) }) { padding ->
+    Scaffold(topBar = { TopAppBar(title = { Text("RingLink S26") }) }) { padding ->
         Column(
             Modifier
                 .padding(padding)
@@ -109,12 +117,14 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
                 Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Status") })
                 Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Steps") })
                 Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("History") })
+                Tab(selected = tab == 3, onClick = { tab = 3 }, text = { Text("Settings") })
             }
+            val scroll = androidx.compose.runtime.key(tab) { rememberScrollState() }
             Column(
                 Modifier
                     .padding(16.dp)
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(scroll),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (tab == 1) {
@@ -125,6 +135,8 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
                     HistoryScreen(vm)
                     return@Column
                 }
+            if (tab == 0) {
+            CollectorCard(vm, service, ui) { runtimePermissions.launch(requiredPermissions()) }
             TodayCard(vm)
 
             SectionCard("Rings") {
@@ -228,7 +240,7 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
 
             SectionCard("Data") {
                 Text("${ui.storedEpochs} records stored locally")
-                Text("${ui.pendingExport} waiting to export")
+
                 if (service.lastSyncAt > 0) {
                     Text(
                         "Last sync: " + DateFormat.getDateTimeInstance()
@@ -243,53 +255,43 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
                 )
             }
 
+            Diagnostics(service, vm)
+            return@Column
+            }
+            CalendarControls()
+            BridgeControls()
             SectionCard("Health Connect") {
-                when {
-                    !ui.healthConnectAvailable ->
-                        Text("Not available on this device.")
-                    ui.healthConnectGranted ->
-                        Text("Connected — heart rate, HRV, SpO₂, respiratory rate, skin temperature, steps and estimated sleep.")
-                    else -> {
-                        Text("Permission needed to write your ring data.")
-                        Button(onClick = { healthPermissions.launch(vm.exporter.permissions) }) {
-                            Text("Grant")
-                        }
-                    }
-                }
-                ToggleRow("Export to Health Connect", ui.exportToHealthConnect, vm::setExport)
+                HealthControls(vm.exporter, ui.exportToHealthConnect, vm::setExport, ui.estimateSleep)
                 ToggleRow("Estimate sleep", ui.estimateSleep, vm::setEstimateSleep)
                 Text(
                     "The ring does not report sleep, so it is inferred from stillness and a " +
                         "drop in heart rate — a good estimate, not a measurement.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                OutlinedButton(onClick = { vm.reExport() }, Modifier.fillMaxWidth()) {
-                    Text("Re-export everything")
-                }
+                Text("CSV includes private readings and device identifiers in plain text.")
                 OutlinedButton(
                     onClick = { exportCsv.launch("ringlink-${System.currentTimeMillis() / 1000}.csv") },
                     Modifier.fillMaxWidth(),
-                ) { Text("Export all data as CSV") }
+                ) { Text("Export decoded readings as CSV") }
                 ui.exportMessage?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
                 Text(
-                    "Everything the app holds, with each reading's raw ring counter alongside its " +
+                    "Decoded values only, with each reading's raw ring counter alongside its " +
                         "timestamp — so the file stays correctable if the time anchor ever is.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Text(
-                    "Rewrites all stored records at their current timestamps — use it after a " +
-                        "clock correction, or once permission is granted.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
 
             SectionCard("Backups") {
+                KeyControls { old, password ->
+                    legacy = old
+                    restorePass = password
+                    restoreFrom.launch(arrayOf("*/*"))
+                }
                 val b = ui.backup
                 val job by vm.backupJob.collectAsState()
                 Text(
-                    "This phone holds the only complete copy of what your rings recorded: reading " +
-                        "history off a ring erases it there, and Health Connect only gets derived " +
-                        "records. A backup keeps every reading and your settings in one file.",
+                    "Reading history can erase it from the ring. Health Connect only receives derived " +
+                        "records. Keep a verified encrypted backup before changing phones.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -297,10 +299,6 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
                         onClick = { backupTo.launch(BackupRotation.manualNameFor(System.currentTimeMillis())) },
                         enabled = !job.busy,
                     ) { Text("Back up now") }
-                    OutlinedButton(
-                        onClick = { restoreFrom.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
-                        enabled = !job.busy,
-                    ) { Text("Restore…") }
                 }
                 Text(
                     "Restoring merges: readings are only ever added, never overwritten, so restoring " +
@@ -345,9 +343,7 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Back up to the folder now") }
                 Text(
-                    "Choose any folder the file picker offers — a cloud folder such as Drive or " +
-                        "Nextcloud keeps copies off the phone. Backups are not encrypted: they " +
-                        "contain your health data, so keep them somewhere private.",
+                    "Keep the recovery passphrase separately. Use a private folder for encrypted .rlb files.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 job.message?.let { msg ->
@@ -362,8 +358,7 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
             }
 
             SectionCard("Buzz the ring") {
-                ToggleRow("On notifications", ui.buzzOnNotifications, vm::setBuzzOnNotifications)
-                ToggleRow("On incoming calls", ui.buzzOnCalls, vm::setBuzzOnCalls)
+                AlertControls(vm, ui)
                 if (!ui.notificationAccess) {
                     Text(
                         "Notification access is off, so notifications cannot buzz the ring.",
@@ -432,7 +427,7 @@ private fun RingLinkApp(vm: MainViewModel = viewModel()) {
 
             SectionCard("Permissions") {
                 Button(onClick = { runtimePermissions.launch(requiredPermissions()) }, Modifier.fillMaxWidth()) {
-                    Text("Grant Bluetooth, phone and notification permissions")
+                    Text("Grant Bluetooth and notification permissions")
                 }
                 OutlinedButton(onClick = { vm.refresh() }, Modifier.fillMaxWidth()) { Text("Refresh") }
             }
@@ -576,8 +571,8 @@ private fun RestoreDialog(p: PendingRestore, onConfirm: () -> Unit, onCancel: ()
                 Text("${p.epochs} epochs, ${p.readings} device readings")
                 if (p.problems.isEmpty()) {
                     Text(
-                        "It will be merged into what is here: anything missing is added, nothing " +
-                            "already here is changed.",
+                        "Only missing readings will be added. Collection and Health Connect export will " +
+                            "pause and companion access will be revoked. Review settings before resuming.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 } else {
@@ -603,13 +598,13 @@ internal fun SectionCard(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label)
+        Text(label, Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = onChange)
     }
 }
@@ -620,5 +615,5 @@ private fun requiredPermissions(): Array<String> = buildList {
         add(Manifest.permission.BLUETOOTH_SCAN)
     }
     if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-    add(Manifest.permission.READ_PHONE_STATE)
+
 }.toTypedArray()

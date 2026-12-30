@@ -49,11 +49,11 @@ class Settings(context: Context) {
         set(v) = prefs.edit { putLong(KEY_LAST_SYNC, v) }
 
     var buzzOnNotifications: Boolean
-        get() = prefs.getBoolean(KEY_BUZZ_NOTIF, true)
+        get() = prefs.getBoolean(KEY_BUZZ_NOTIF, false)
         set(v) = prefs.edit { putBoolean(KEY_BUZZ_NOTIF, v) }
 
     var buzzOnCalls: Boolean
-        get() = prefs.getBoolean(KEY_BUZZ_CALLS, true)
+        get() = prefs.getBoolean(KEY_BUZZ_CALLS, false)
         set(v) = prefs.edit { putBoolean(KEY_BUZZ_CALLS, v) }
 
     /**
@@ -155,7 +155,7 @@ class Settings(context: Context) {
         set(v) = prefs.edit { putLong(KEY_WEATHER_AT, v) }
 
     var exportToHealthConnect: Boolean
-        get() = prefs.getBoolean(KEY_EXPORT_HC, true)
+        get() = prefs.getBoolean(KEY_EXPORT_HC, false)
         set(v) = prefs.edit { putBoolean(KEY_EXPORT_HC, v) }
 
     /** Package names that should never buzz the ring. */
@@ -188,7 +188,7 @@ class Settings(context: Context) {
         const val KEY_ADDRESS = "ring_address"
         const val KEY_NAME = "ring_name"
         const val KEY_EPOCH = "epoch_anchor"
-        const val KEY_EPOCH_DONE = "epoch_calibrated"
+        const val KEY_EPOCH_DONE = "epoch_verified_v2"
         const val KEY_LAST_SYNC = "last_sync"
         const val KEY_BUZZ_NOTIF = "buzz_notifications"
         const val KEY_BUZZ_CALLS = "buzz_calls"

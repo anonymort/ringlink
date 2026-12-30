@@ -22,6 +22,7 @@
 
     <!-- Incoming-call detection. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
 
     <!-- A health alarm has to reach the user even on a silenced phone. -->
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -45,12 +46,20 @@
         <package android:name="com.google.android.apps.healthdata" />
     </queries>
 
+    <permission android:name="${applicationId}.BRIDGE" android:protectionLevel="signature" />
+
     <application
         android:name=".RingLinkApp"
-        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_rules"
+        android:fullBackupContent="false"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.RingLink">
+
+        <provider android:name=".bridge.PrivateBridge" android:authorities="${applicationId}.data"
+            android:permission="${applicationId}.BRIDGE" android:exported="true" />
 
         <activity
             android:name=".ui.MainActivity"

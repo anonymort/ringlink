@@ -46,37 +46,28 @@ per channel (0x00 sleep, 0x03 all-day, 0x02 sport):
   07 00 00                                          kick the stream
   then, for every frame that arrives:
     0x4c page → persist → cc 00 00
-    0x47 page → discard → c7 00 00
+    0x47 page → archive original bytes → c7 00 00
     0x4d page → persist → cd 00 00
     0x11 heartbeat      → 91 00 00
     0x87/0x10 new header→ 07 00 00
-  stop on 0x50, or on repeated silence
+  finish on a complete 0x50 frame. Silence means an incomplete transfer.
 ```
 
-**The ACK is a destructive read.** It advances the ring's single shared resume pointer; the ring
-then drops that page. Persist first, always.
+**Treat history as a destructive read.** The observed behaviour is consistent with a shared
+resume pointer. A second app may never see pages the first has collected. Keep one active
+collector. RingLink commits the whole frame and any decoded rows in a single Room transaction
+before acknowledging it. See [History, backup and timestamps](HISTORY.md).
 
-Cursors are `unix_seconds − epoch`, big-endian.
+**Counter origins.** Capture notes for FR05 report two constants 14,400 seconds apart.
+One sample made the newest record appear four hours in the future under `1577808000`,
+while `1577793600` put it 3.6 minutes before collection. A separate 1,049-record capture
+in `RingClockTest` favours `1577808000`. The sync-open cursor matched the capture time under
+`1577808000`. The discontinuity below remains unexplained.
 
-**The 4-hour epoch dispute.** Two anchors circulate — `1577793600` (OpenCircuit) and `1577808000`
-(Gadgetbridge), exactly 14400 s apart. Measured on a Gen 3 (FR05), they are not two guesses at one
-number: they describe **two different fields**.
-
-- **Record counters** in `0x4c` pages anchor at **`1577793600`**. Decisive test: with the other
-  anchor the newest record of a sync lands *four hours after the sync that fetched it*, and a
-  record from the future is impossible. With this one it lands 3.6 minutes before — as it should.
-- The **cursor the vendor app writes** in its `02 00` sync-open anchors at `1577808000`: a captured
-  cursor matches its capture time exactly under that constant and only that one.
-
-Health data is timestamped from record counters, so `1577793600` is the anchor that matters.
-
-Two hazards this uncovered, both now guarded in code:
-
-1. `0x47` counters must never feed clock calibration. They are the least trustworthy thing here,
-   and letting them anchor the clock once dragged an entire archive four hours out.
-2. Calibration must be **one-shot**. A shifted anchor makes a wrongly-dated record look like "now",
-   so recalibration can always justify itself — repeated calibration is a mechanism for drift, not
-   for accuracy.
+Wire cursors use `unix_seconds − 1577808000`, big-endian. The record origin is an independent
+setting. The app keeps existing record origins and defaults to `1577808000` on a new install.
+It never shifts the archive to fit an old or future sample. Vital timestamps need fresh evidence
+from each ring before export. Optical and sport counters cannot establish that evidence.
 
 ## Records
 
@@ -111,8 +102,9 @@ captures and the vendor app's two case fields, `chargingCasePower` and `charging
 
 **State only flows inside a session.** On a Gen 3 the ring sends no descriptor at all after a bare
 connection — not on request, not spontaneously — until a session is open. RingLink therefore
-authenticates after every connect and asks with `07 00 00`, then `d0 00 00`, falling back to a sync
-if neither gets an answer. Neither request is destructive; only acknowledging a history page is.
+asks with `07 00 00`, then `d0 00 00` when collection is allowed. Failed telemetry requests
+never start a history transfer. The effect of a bare fetch on every firmware's history pointer is
+uncertain, so protected hours also gate status refreshes.
 
 Measured on a Gen 3 (FR05.010 and again on FR05.012): after authentication `d0 00 00` drew no answer
 in 6 s, while `07 00 00` returned a `0x87` descriptor within a second — with no sync session open —
@@ -125,7 +117,7 @@ battery % at 1, state at 2 (`0x04` = charging), steps `u16` at 4, two skin-tempe
 0.1 °C at 6 and 8, battery mV at 14, charging-case byte at 17.
 
 **`0x47` pages** are a sparse 15-minute optical/perfusion trend (30 × 10-bit samples per record) —
-about 50× too slow for a pulse. Acknowledged, then discarded.
+about 50× too slow for a pulse. Stored in full before acknowledgement.
 
 ## Device commands
 

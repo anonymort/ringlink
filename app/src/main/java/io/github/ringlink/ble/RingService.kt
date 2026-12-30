@@ -18,14 +18,22 @@ import io.github.ringlink.L
 import io.github.ringlink.data.Ring
 import io.github.ringlink.data.RingDatabase
 import io.github.ringlink.data.StepStore
-import io.github.ringlink.data.WearRules
 import io.github.ringlink.weather.WeatherStore
 import io.github.ringlink.widget.RingStatusWidget
 import io.github.ringlink.data.RingRepository
 import io.github.ringlink.data.Settings
 import io.github.ringlink.health.HealthExporter
 import io.github.ringlink.protocol.Descriptor
-import io.github.ringlink.protocol.EpochRecord
+import io.github.ringlink.protocol.HistoryPage
+import io.github.ringlink.protocol.PageReceipt
+import io.github.ringlink.protocol.RingTransport
+import io.github.ringlink.data.CollectionPolicy
+import android.bluetooth.BluetoothManager
+import android.os.BatteryManager
+import android.os.SystemClock
+import java.io.IOException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.flow.update
 import io.github.ringlink.protocol.Opcodes
 import io.github.ringlink.protocol.LiveMeasurement
 import io.github.ringlink.protocol.LiveMode
@@ -50,7 +58,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -65,7 +72,36 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class RingService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob())
+    private val scope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, e ->
+        L.w("Ring operation stopped: ${e.javaClass.simpleName}")
+        if (!stopped) state.update { it.copy(status = "Operation interrupted. Check the connection.") }
+    })
+    @Volatile private var stopped = false
+    private val policy by lazy { CollectionPolicy(this) }
+    private fun enabled() = !stopped && hasBluetooth(this) && policy.canConnect()
+    private fun collecting() = !stopped && hasBluetooth(this) && policy.canCollect()
+    private fun allowed(address: String) = collecting() && settings.rings.any { it.address == address }
+    private val outcomes by lazy { OutcomeStore(this) }
+    private val phoneDrain = DrainMeter()
+    private val ringDrain = ConcurrentHashMap<String, DrainMeter>()
+    private val attempts = ConcurrentHashMap<String, RingOutcome>()
+    private fun outcome(address: String) = attempts.getOrPut(address) { outcomes.load(address) }
+    private val checks = java.util.concurrent.atomic.AtomicInteger()
+    private val gapCounts = ConcurrentHashMap<String, Int>()
+    private val gapOpen = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var held = false
+    private fun halt() {
+        stopped = true
+        scope.cancel()
+        dropAllLinks()
+        state.update { it.copy(syncing = false, measuring = null, status = "Disconnected") }
+    }
+
+    @Synchronized private fun changeOutcome(address: String, transform: (RingOutcome) -> RingOutcome) {
+        val current = attempts.compute(address) { _, prev -> transform(prev ?: outcomes.load(address)) } ?: return
+        outcomes.save(address, current)
+        updateRing(address) { it.copy(sync = current) }
+    }
     private lateinit var settings: Settings
     private lateinit var repo: RingRepository
     private lateinit var exporter: HealthExporter
@@ -78,7 +114,6 @@ class RingService : Service() {
     private val chargerWatch = ChargerWatch()
     private val lastDescriptorAt = ConcurrentHashMap<String, Long>()
     private val lastWakeAt = ConcurrentHashMap<String, Long>()
-    @Volatile private var lastFallbackSyncAt = 0L
     private val syncing = Mutex()
     private val measuring = Mutex()
     private var watchdogJob: Job? = null
@@ -97,14 +132,19 @@ class RingService : Service() {
                     refreshStatus("screen")
                     RingStatusWidget.request(context)
                 }
-                BluetoothAdapter.ACTION_STATE_CHANGED ->
-                    when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
-                        BluetoothAdapter.STATE_TURNING_OFF -> dropAllLinks()
-                        BluetoothAdapter.STATE_ON -> {
-                            L.i("Bluetooth is back on")
-                            scope.launch { connectAll() }
-                        }
-                    }
+            }
+        }
+    }
+
+    // Bluetooth broadcasts can originate in a privileged component with a different UID.
+    // Never trust an intent extra to decide whether to start or tear down a link.
+    private val adapterEvents = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val actual = runCatching { getSystemService(BluetoothManager::class.java)?.adapter?.state }.getOrNull()
+            when (actual) {
+                BluetoothAdapter.STATE_ON -> if (collecting()) scope.launch { connectAll() }
+                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF, null -> dropAllLinks()
             }
         }
     }
@@ -112,33 +152,42 @@ class RingService : Service() {
     private var callMonitor: CallMonitor? = null
     private var callAlertJob: Job? = null
     private var notificationStarted = false
+    @Volatile private var notificationContent: Pair<String, String>? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
         settings = Settings(this)
         repo = RingRepository(RingDatabase.get(this).dao())
         exporter = HealthExporter(this, repo, settings)
         clock = RingClock(settings.epochAnchor, settings.epochCalibrated)
-        if (settings.buzzOnCalls) {
-            callMonitor = CallMonitor(
-                context = this,
-                onRingingStarted = { startCallAlert() },
-                onRingingStopped = { stopCallAlert() },
-            ).also { it.start() }
+        if (!enabled()) {
+            stopped = true
+            stopSelf()
+            return
         }
-        startForegroundNotification()
+        try {
+            startForegroundNotification()
+        } catch (e: RuntimeException) {
+            stopped = true
+            RecoveryNotice.show(this)
+            stopSelf()
+            return
+        }
+        instance = this
+        RecoveryNotice.clear(this)
         publishRings()
         val phoneFilter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
-            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
+        val adapterFilter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
         if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(adapterEvents, adapterFilter, Context.RECEIVER_EXPORTED)
             registerReceiver(phoneEvents, phoneFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
+            registerReceiver(adapterEvents, adapterFilter)
             registerReceiver(phoneEvents, phoneFilter)
         }
         scope.launch { restoreCaseHistory() }
@@ -146,19 +195,45 @@ class RingService : Service() {
         scope.launch { runCatching { WeatherStore(RingDatabase.get(this@RingService).dao()).warm() } }
     }
 
+    private fun refreshCallMonitor() {
+        if (!collecting() || !settings.buzzOnCalls ||
+            checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            stopCallAlert()
+            callMonitor?.stop()
+            callMonitor = null
+            return
+        }
+        if (callMonitor == null) {
+            callMonitor = CallMonitor(
+                context = this,
+                onRingingStarted = { startCallAlert() },
+                onRingingStopped = { stopCallAlert() },
+            ).also { it.start() }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!enabled() || settings.rings.isEmpty() || intent?.action == ACTION_STOP) {
+            halt()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startWatchdog()
+        refreshCallMonitor()
+        if (!collecting()) {
+            protectSleep()
+            return START_STICKY
+        }
+        held = false
+        reconcileLinks()
         when (intent?.action) {
-            ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
             ACTION_SYNC -> scope.launch { syncAll(force = true) }
             ACTION_BUZZ -> {
                 val key = intent.getStringExtra(EXTRA_KEY)
                 scope.launch { buzz(key) }
             }
-            ACTION_REEXPORT -> scope.launch { reExport() }
-            ACTION_EXPORT_HISTORY -> {
-                scope.launch { connectAll() }
-                scope.launch { exportHistory() }
-            }
+            ACTION_REEXPORT, ACTION_EXPORT_HISTORY -> scope.launch { exportPending() }
             ACTION_MEASURE -> {
                 val mode = if (intent.getStringExtra(EXTRA_MODE) == MODE_SPO2) {
                     LiveMode.SPO2
@@ -174,11 +249,12 @@ class RingService : Service() {
             }
             else -> scope.launch { connectAll() }
         }
-        startWatchdog()
         return START_STICKY
     }
 
     override fun onDestroy() {
+        stopped = true
+        runCatching { unregisterReceiver(adapterEvents) }
         runCatching { unregisterReceiver(phoneEvents) }
         instance = null
         // No ring is heard once the service is gone; the widget should not say otherwise.
@@ -196,14 +272,40 @@ class RingService : Service() {
 
     private fun clientFor(address: String): RingBleClient =
         clients.getOrPut(address) {
-            RingBleClient(this).apply {
-                onConnectionChange = { up ->
-                    updateRing(address) { it.copy(connected = up) }
-                    if (up) startIdleLoop(address) else idleJobs.remove(address)?.cancel()
+            RingBleClient(this) { allowed(address) }.apply {
+                onChange = { next ->
+                    if (next != LinkPhase.READY) idleJobs.remove(address)?.cancel()
+                    if (next == LinkPhase.READY || next == LinkPhase.BACKOFF || next == LinkPhase.DISCONNECTED) {
+                        changeOutcome(address) {
+                            it.copy(
+                                connectedAt = if (next == LinkPhase.READY) System.currentTimeMillis() else it.connectedAt,
+                                authenticated = false,
+                            )
+                        }
+                    }
+                    updateRing(address) {
+                        it.copy(connected = next == LinkPhase.READY, phase = next, recovery = issue,
+                            sync = it.sync.copy(authenticated = false))
+                    }
                 }
                 onReady = { scope.launch { onRingReady(address) } }
             }
         }
+
+    private fun reconcileLinks() {
+        val active = settings.rings.map { it.address }.toSet()
+        clients.keys.filterNot { it in active }.forEach { clients.remove(it)?.disconnect() }
+        state.update { current -> current.copy(rings = current.rings.filter { it.address in active }) }
+    }
+
+    private fun protectSleep() {
+        if (!held) {
+            held = true
+            stopCallAlert()
+            dropAllLinks()
+        }
+        state.update { it.copy(status = "Sleep protection active", measuring = null) }
+    }
 
     /**
      * Bluetooth going off takes every link and pending background connect with it, without
@@ -224,27 +326,15 @@ class RingService : Service() {
     }
 
     private suspend fun ensureConnected(address: String): Boolean {
+        if (!allowed(address)) return false
         val client = clientFor(address)
         if (client.isConnected) return true
 
         val lock = connectLocks.getOrPut(address) { Mutex() }
-        // Those who waited on the lock find the link up too, but only the one who made it syncs.
-        var madeIt = false
-        val ok = lock.withLock {
-            if (client.isConnected) return@withLock true
-            L.i("connecting to $address")
-            val connected = client.connect(address)
-            L.i("connect $address -> $connected")
-            updateRing(address) { it.copy(connected = connected) }
-            madeIt = connected
-            // Identity, the idle loop and waking the ring's telemetry happen in onRingReady, which
-            // runs for every connection — including background connects nobody is awaiting.
-            connected
+        return lock.withLock {
+            if (!allowed(address)) return@withLock false
+            client.isConnected || client.connect(address)
         }
-
-        // Outside the lock: syncAll() calls ensureConnected() again and a Mutex is not reentrant.
-        if (madeIt && shouldAutoSync()) scope.launch { syncAll(force = false) }
-        return ok
     }
 
     /**
@@ -252,14 +342,17 @@ class RingService : Service() {
      * descriptor every ~30-60 s. Left unanswered the link goes stale and frames pile up.
      */
     private fun startIdleLoop(address: String) {
+        if (!allowed(address) || !clientFor(address).isConnected) return
         idleJobs.remove(address)?.cancel()
         val client = clientFor(address)
         idleJobs[address] = scope.launch {
-            while (isActive) {
-                val frame = withTimeoutOrNull(30_000) { client.incoming.receive() } ?: continue
+            val stream = client.stream(reset = false)
+            while (isActive && client.current(stream)) {
+                val frame = stream.incoming.receiveCatching().getOrNull() ?: return@launch
+                if (!client.current(stream)) return@launch
                 if (frame.isEmpty()) continue
                 when (frame[0].toInt() and 0xff) {
-                    Opcodes.RESP_HEARTBEAT -> client.write(Opcodes.HEARTBEAT_ACK)
+                    Opcodes.RESP_HEARTBEAT -> stream.write(Opcodes.HEARTBEAT_ACK)
                     Opcodes.RESP_DESCRIPTOR_QUERY, Opcodes.RESP_DESCRIPTOR_FETCH ->
                         Descriptor.parse(frame)?.let { handleDescriptor(address, it) }
                 }
@@ -408,15 +501,27 @@ class RingService : Service() {
      * reached the battery check or the charger watch.
      */
     private suspend fun handleDescriptor(address: String, d: Descriptor) {
+        if (!allowed(address)) return
         val rssi = rssiFor(address)
         // A reading already taken off the link is stored even if the loop that took it is being
         // cancelled — by a sync starting, say — or it would simply be lost.
         val chargerChanged = withContext(NonCancellable) { repo.recordDescriptor(address, d, rssi) }
-        lastDescriptorAt[address] = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        lastDescriptorAt[address] = elapsed
+        gapOpen.remove(address)
+        val manager = getSystemService(BatteryManager::class.java)
+        val phoneRate = manager?.let {
+            phoneDrain.sample(elapsed, it.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), it.isCharging)
+        }
         val charging = repo.isCharging(address)
+        val ringRate = ringDrain.getOrPut(address) { DrainMeter() }.sample(elapsed, d.batteryPercent, charging)
         if (chargerChanged) onChargerChanged(address, charging)
         updateRing(address) {
             it.copy(
+                metrics = it.metrics.copy(
+                    phoneRate = phoneRate,
+                    ringRate = ringRate,
+                ),
                 battery = d.batteryPercent,
                 onCharger = charging,
                 worn = repo.isWorn(address),
@@ -437,6 +542,7 @@ class RingService : Service() {
      * coming on, the app opening, the widget's refresh, a ring going on or off its charger.
      */
     fun refreshStatus(reason: String) {
+        if (!collecting()) return
         L.d("status refresh: $reason")
         settings.rings.forEach { ring -> scope.launch { requestState(ring.address) } }
     }
@@ -444,18 +550,25 @@ class RingService : Service() {
     private suspend fun requestState(address: String) {
         // Either of these already has the link, and brings descriptors of its own.
         if (measuring.isLocked || syncing.isLocked || sessionRing == address) return
-        val now = System.currentTimeMillis()
-        val last = lastStateRequestAt[address]
-        if (last != null && now - last < STATE_REQUEST_GAP_MS) return
-        lastStateRequestAt[address] = now
+        if (!allowed(address)) return
+        val now = SystemClock.elapsedRealtime()
+        synchronized(lastStateRequestAt) {
+            if (LinkPolicy.cached(now, lastDescriptorAt[address], lastStateRequestAt[address], policy.statusGapMs())) return
+            lastStateRequestAt[address] = now
+        }
         val client = clientFor(address)
         if (!client.isConnected) {
-            if (!client.backgroundConnectArmed) ensureConnected(address)
+            if (!client.connecting) ensureConnected(address)
             return
         }
         val seenBefore = lastDescriptorAt[address]
         // Refused means the link is busy, or still being set up — which wakes the ring itself.
-        if (!client.writeOnce(Opcodes.FETCH)) return
+        if (!syncing.tryLock()) return
+        try {
+            if (measuring.isLocked || !client.writeOnce(Opcodes.FETCH)) return
+        } finally {
+            syncing.unlock()
+        }
         // Answered as a descriptor, which the idle loop handles like any other: within a second on
         // both generations. A link that has not been authenticated yet needs a session first.
         delay(STATE_REPLY_WAIT_MS)
@@ -483,15 +596,16 @@ class RingService : Service() {
     }
 
     /**
-     * The link's signal strength, read at most every [RSSI_EVERY_MS] per ring and never while a
+     * The radio signal strength, sampled at most once per configured gap and never while a
      * session — a sync or a measurement — owns the link: it is a GATT operation of its own, and the
      * session's writes come first.
      */
     private suspend fun rssiFor(address: String): Int? {
-        if (sessionRing == address || measuring.isLocked) return null
-        val now = System.currentTimeMillis()
+        if (sessionRing == address || measuring.isLocked || syncing.isLocked) return null
+        if (!allowed(address) || policy.rssiGapMs() == Long.MAX_VALUE) return null
+        val now = SystemClock.elapsedRealtime()
         val last = lastRssiAt[address]
-        if (last != null && now - last < RSSI_EVERY_MS) return null
+        if (last != null && now - last < policy.rssiGapMs()) return null
         lastRssiAt[address] = now
         return try {
             clientFor(address).readRssi()
@@ -511,19 +625,22 @@ class RingService : Service() {
      * noticed the silence.
      */
     private suspend fun onRingReady(address: String) {
+        if (!allowed(address)) return
         val client = clientFor(address)
-        // Standard GATT, and the only trustworthy source for generation and firmware.
-        runCatching { client.readDeviceInfo() }.getOrNull()?.let { info ->
-            L.i("$address is ${info.summary()}")
-            updateRing(address) { it.copy(info = info) }
+        if (shouldAutoSync(address) && !syncing.isLocked) syncAll(force = false)
+        if (!allowed(address) || !client.isConnected) return
+        if (sessionRing != address && !measuring.isLocked && idleJobs[address]?.isActive != true) {
+            readInfo(address)
+            if (sessionRing != address && !measuring.isLocked) {
+                lastWakeAt.remove(address)
+                wakeTelemetry(address)
+                if (!syncing.isLocked && !measuring.isLocked && idleJobs[address]?.isActive != true) startIdleLoop(address)
+            }
         }
-        // Not under a sync of this ring: the idle loop would take the frames its session waits
-        // for — the authentication reply among them — and the sync restarts the loop itself.
-        if (sessionRing != address) startIdleLoop(address)
-        // A new connection deserves its first wake straight away; the rate limit is there to stop
-        // repeated wakes of one silent connection, not to delay the first one after a reconnect.
-        lastWakeAt.remove(address)
-        wakeTelemetry(address)
+    }
+
+    private suspend fun readInfo(address: String) {
+        clientFor(address).readDeviceInfo()?.let { info -> updateRing(address) { it.copy(info = info) } }
     }
 
     /** The ring's sink for a sync, with descriptors routed through [handleDescriptor]. */
@@ -532,10 +649,10 @@ class RingService : Service() {
         return object : RecordSink by base {
             override suspend fun onDescriptor(descriptor: Descriptor) = handleDescriptor(address, descriptor)
 
-            override suspend fun onEpochs(channel: Int, records: List<EpochRecord>) {
-                base.onEpochs(channel, records)
-                // Stored first, then noted: these epochs' pulse will re-judge the quarters they cover.
-                records.minOfOrNull { it.counter }?.let { settings.notePulseEpochs(address, it) }
+            override suspend fun commitPage(page: HistoryPage): PageReceipt {
+                val receipt = base.commitPage(page)
+                page.epochs.minOfOrNull { it.counter }?.let { settings.notePulseEpochs(address, it) }
+                return receipt
             }
         }
     }
@@ -544,27 +661,13 @@ class RingService : Service() {
      * Get the ring reporting its state — battery, temperature, charging, and the case.
      *
      * A connection on its own is not enough. On a Gen 3 the ring sends no descriptor at all until a
-     * session is open: a documented observation, and what was seen here, where battery and case
-     * stayed blank after every reconnect until the next sync. That left the charger effectively out
-     * of reach for hours at a time.
-     *
-     * So after connecting this authenticates and asks, trying the two documented state requests in
-     * turn — `07 00 00` for a `0x87`, then `d0 00 00` for a `0x10`. Neither is destructive: history
-     * is only lost when a page is acknowledged, and nothing here acknowledges anything. If the ring
-     * still says nothing, a sync is the one thing known to wake it, so that is the fallback —
-     * outside quiet hours, which exist to leave the night's backlog alone.
+     * session is open. Never fall back to a destructive sync on a telemetry failure.
      */
     private suspend fun wakeTelemetry(address: String) {
-        if (measuring.isLocked) return
-        // At most once per stale period per ring. Without this a ring that never answers would be
-        // woken on every watchdog tick, each failure falling back to a full sync — a sync every
-        // 45 seconds, for as long as it stayed silent.
-        val now = System.currentTimeMillis()
+        if (!allowed(address) || measuring.isLocked) return
+        val now = SystemClock.elapsedRealtime()
         val last = lastWakeAt[address]
-        if (last != null && now - last < TELEMETRY_STALE_MS) return
-        // A sync opens its own session, which is all this does; never run alongside one. Counted as
-        // a wake only once it can run: stamped before, a wake skipped for a sync whose session then
-        // failed left the ring silent for the whole stale period.
+        if (last != null && now - last < LinkPolicy.staleMs(policy.statusGapMs())) return
         if (!syncing.tryLock()) return
         if (measuring.isLocked) {
             // Started between the check above and the lock; it owns the link now.
@@ -572,57 +675,50 @@ class RingService : Service() {
             return
         }
         lastWakeAt[address] = now
-        var flowing = false
         try {
             val client = clientFor(address)
             if (!client.isConnected) return
             idleJobs.remove(address)?.cancelAndJoin()
-            val session = SyncSession(address, client, liveSink(address), clock)
+            val stream = client.stream()
+            val session = SyncSession(address, stream, liveSink(address), clock)
             if (!session.authenticate()) {
-                L.w("telemetry: authentication failed for $address")
+                changeOutcome(address) { it.copy(authenticated = false) }
+                updateRing(address) { it.copy(recovery = "Telemetry authentication failed") }
+                L.w("Telemetry authentication failed")
                 return
             }
+            if (!client.current(stream)) return
+            changeOutcome(address) { it.copy(authenticated = true) }
             // 07 first: measured on a Gen 3 (FR05.010), d0 drew no answer in 6 s while 07 brought a
             // descriptor within a second. d0 stays as the fallback, being what other firmware is
             // documented to answer.
             for ((label, request) in listOf("07" to Opcodes.FETCH, "d0" to Opcodes.STATUS_QUERY)) {
-                client.write(request)
-                val d = awaitDescriptor(client, TELEMETRY_WAIT_MS)
+                stream.write(request)
+                val d = awaitDescriptor(stream, TELEMETRY_WAIT_MS)
                 if (d != null) {
                     handleDescriptor(address, d)
+                    updateRing(address) { it.copy(recovery = null) }
                     L.i("telemetry flowing for $address after $label")
-                    flowing = true
                     return
                 }
             }
-            L.w("telemetry: $address sent no state after 07 or d0")
+            updateRing(address) { it.copy(recovery = "No telemetry response") }
         } finally {
             // Restarted before the lock goes, so a sync queued on it finds the loop to stop; and not
             // at all under a measurement, which would lose its frames to it.
             if (!measuring.isLocked) startIdleLoop(address)
             syncing.unlock()
-            val nowMs = System.currentTimeMillis()
-            if (!flowing &&
-                !measuring.isLocked &&
-                !settings.isQuietHour(Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) &&
-                nowMs - lastFallbackSyncAt > FALLBACK_SYNC_MIN_GAP_MS
-            ) {
-                // Bounded separately from the wake: a link that keeps dropping and coming back must
-                // not turn into a sync on every reconnect.
-                lastFallbackSyncAt = nowMs
-                scope.launch { syncAll(force = true) }
-            }
         }
     }
 
     /** Wait for a descriptor, answering heartbeats meanwhile so the link stays healthy. */
-    private suspend fun awaitDescriptor(client: RingBleClient, timeoutMs: Long): Descriptor? =
+    private suspend fun awaitDescriptor(stream: RingTransport, timeoutMs: Long): Descriptor? =
         withTimeoutOrNull(timeoutMs) {
             while (true) {
-                val frame = client.incoming.receive()
+                val frame = stream.incoming.receive()
                 if (frame.isEmpty()) continue
                 when (frame[0].toInt() and 0xff) {
-                    Opcodes.RESP_HEARTBEAT -> client.write(Opcodes.HEARTBEAT_ACK)
+                    Opcodes.RESP_HEARTBEAT -> stream.write(Opcodes.HEARTBEAT_ACK)
                     Opcodes.RESP_DESCRIPTOR_QUERY, Opcodes.RESP_DESCRIPTOR_FETCH ->
                         Descriptor.parse(frame)?.let { return@withTimeoutOrNull it }
                 }
@@ -635,26 +731,44 @@ class RingService : Service() {
         if (watchdogJob?.isActive == true) return
         watchdogJob = scope.launch {
             while (isActive) {
-                delay(WATCHDOG_INTERVAL_MS)
-                // A measurement or sync owns the link while it runs, and reconnecting under it
-                // tears the session down — which is exactly how a measurement came back empty.
-                if (measuring.isLocked || syncing.isLocked) continue
-                val now = System.currentTimeMillis()
-                settings.rings.forEach { ring ->
-                    val lastState = lastDescriptorAt[ring.address]
-                    val quietFor = if (lastState == null) Long.MAX_VALUE else now - lastState
-                    if (clientFor(ring.address).isConnected && quietFor > TELEMETRY_STALE_MS) {
-                        val since = if (lastState == null) "since connecting" else "for ${quietFor / 1000}s"
-                        L.d("watchdog: no state from ${ring.address} $since, waking it")
-                        wakeTelemetry(ring.address)
+                delay(LinkPolicy.watchMs(clients.values.any { !it.isConnected }, collecting(), policy.statusGapMs()))
+                try {
+                    if (!enabled() || settings.rings.isEmpty()) {
+                        halt()
+                        stopSelf()
+                        return@launch
                     }
-                }
-                settings.rings.forEach { ring ->
-                    val client = clientFor(ring.address)
-                    if (!client.isConnected && !client.backgroundConnectArmed) {
-                        L.d("watchdog: ${ring.address} is down, reconnecting")
-                        ensureConnected(ring.address)
+                    if (!collecting()) {
+                        protectSleep()
+                        continue
                     }
+                    val catchUp = held
+                    held = false
+                    if (catchUp) refreshCallMonitor()
+                    if (measuring.isLocked || syncing.isLocked) continue
+                    checks.incrementAndGet()
+                    reconcileLinks()
+                    val now = SystemClock.elapsedRealtime()
+                    val stale = LinkPolicy.staleMs(policy.statusGapMs())
+                    for (ring in settings.rings) {
+                        val address = ring.address
+                        val client = clientFor(address)
+                        client.checkSetup()
+                        val last = lastDescriptorAt[address]
+                        if (last != null && now - last > stale && gapOpen.add(address)) {
+                            gapCounts.merge(address, 1, Int::plus)
+                        }
+                        if (!client.isConnected && !client.connecting) ensureConnected(address)
+                        if (client.isConnected && !syncing.isLocked &&
+                            (last == null || now - last > stale) && !shouldAutoSync(address)
+                        ) wakeTelemetry(address)
+                        updateRing(address) { it }
+                    }
+                    if (catchUp || settings.rings.any { shouldAutoSync(it.address) }) syncAll(force = false)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    L.w("Recovery check interrupted: ${e.javaClass.simpleName}")
                 }
             }
         }
@@ -662,14 +776,6 @@ class RingService : Service() {
 
     // --- actions ---------------------------------------------------------------------------------
 
-    /**
-     * Buzz the ring the user is actually wearing.
-     *
-     * A ring sitting in its charger should stay silent — buzzing it is both useless and the reason
-     * the spare exists. Rings report charging state in their descriptor, so the worn ones are simply
-     * the connected ones that are not charging; if that leaves nobody, fall back to any connection
-     * rather than dropping the notification.
-     */
     /**
      * Keep buzzing for as long as the phone rings.
      *
@@ -704,124 +810,91 @@ class RingService : Service() {
      * distinguishable on a finger and cannot misfire on a ring whose firmware reads that byte
      * differently.
      */
-    enum class BuzzPattern(val pulses: Int, val gapMs: Long) {
-        NOTIFICATION(1, 0),
-        CALL(3, 260),
-    }
+    enum class BuzzPattern(val pulses: Int) { NOTIFICATION(1), CALL(3), REMINDER(2) }
 
-    suspend fun buzz(key: String?, pattern: BuzzPattern = BuzzPattern.NOTIFICATION) {
-        val requestedAt = System.currentTimeMillis()
-        if (key != null && !notificationBurst.allows(requestedAt)) {
-            L.d("buzz skipped: burst budget spent ($key)")
-            return
-        }
+    private fun alertsAllowed() = collecting() && !measuring.isLocked && !syncing.isLocked &&
+        getSystemService(NotificationManager::class.java)?.currentInterruptionFilter ==
+            NotificationManager.INTERRUPTION_FILTER_ALL
 
-        settings.rings.forEach { ring -> ensureConnected(ring.address) }
+    private val alertLock = Mutex()
 
-        val connected = settings.rings.filter { clientFor(it.address).isConnected }
-        if (connected.isEmpty()) {
-            L.w("buzz dropped: no ring connected")
-            return
-        }
-        // Prefer rings that look worn; fall back to any that is merely not charging, so a ring
-        // whose temperature has not arrived yet is not passed over.
-        val notCharging = connected.filterNot { state.value.ringOrNull(it.address)?.onCharger == true }
-        // By what the rings say now, not the held state: a ring just taken off keeps that for a
-        // while, and would take the buzz from the one on the finger.
-        val worn = WearRules.buzzTargets(notCharging, { repo.isWornNow(it.address) }, { repo.isJustOffCharger(it.address) })
-        val targets = worn.ifEmpty { connected }
-
-        if (System.currentTimeMillis() - requestedAt > STALE_BUZZ_MS) {
-            L.w("buzz dropped: connecting took too long to still be useful")
-            return
-        }
-
-        var delivered = false
-        targets.forEach { ring ->
-            val client = clientFor(ring.address)
-            val ok = if (ring.canVibrate) {
-                var any = false
-                repeat(pattern.pulses) { pulse ->
-                    if (client.writeReliably(Opcodes.VIBRATE)) any = true
-                    if (pulse < pattern.pulses - 1) delay(pattern.gapMs)
-                }
-                any
-            } else {
-                // Only Gen 3 has a motor, but every generation has the Find-My-Ring LED — so an
-                // older ring signals with light rather than saying nothing at all.
-                blink(client)
+    /** Alerts are ephemeral. Never reconnect, wait for a history drain or choose an unworn spare. */
+    suspend fun buzz(
+        key: String?,
+        pattern: BuzzPattern = BuzzPattern.NOTIFICATION,
+        valid: () -> Boolean = { true },
+    ): Boolean {
+        if (!alertsAllowed() || !alertLock.tryLock()) return false
+        try {
+            val start = SystemClock.elapsedRealtime()
+            if (key != null && !notificationBurst.allows(start)) return false
+            val preference = when (pattern) {
+                BuzzPattern.CALL -> "calls"
+                BuzzPattern.NOTIFICATION -> "alerts"
+                BuzzPattern.REMINDER -> "reminders"
             }
-            if (ok) {
-                delivered = true
-                val how = if (ring.canVibrate) "buzz" else "blink"
-                L.i("$how delivered to ${ring.shortName}${if (key != null) " ($key)" else ""}")
-            } else {
-                L.w("alert dropped: ${ring.shortName} did not accept the write")
-            }
-        }
-        // Spend the budget only on a buzz the ring actually took: one that never arrived was not
-        // felt, and must not silence the next notification.
-        // Spend the budget only on a buzz the ring actually took: one that never arrived was not
-        // felt, and must not silence the next notification.
-        if (delivered && key != null) notificationBurst.spend()
-    }
-
-    /** Pulse the locator LED: the only signal a ring without a motor can give. */
-    private suspend fun blink(client: RingBleClient): Boolean {
-        if (!client.writeReliably(Opcodes.LED_ON)) return false
-        delay(LED_ON_MS)
-        // Best effort: the light times out on its own, so a failed off is not a failed alert.
-        client.writeReliably(Opcodes.LED_OFF)
-        return true
-    }
-
-    private fun shouldAutoSync(): Boolean {
-        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        if (settings.isQuietHour(hour)) return false
-        return System.currentTimeMillis() - settings.lastSyncAt > MIN_SYNC_INTERVAL_MS
-    }
-
-    suspend fun syncAll(force: Boolean) {
-        if (!force && !shouldAutoSync()) return
-        syncing.withLock {
-            // Queued behind another sync: that one may have just done what this was for.
-            if (!force && !shouldAutoSync()) return@withLock
-            if (measuring.isLocked) {
-                L.d("sync skipped: a measurement has the link")
-                return@withLock
-            }
-            state.value = state.value.copy(syncing = true, status = "Syncing…")
-            var total = 0
-            try {
-                for (ring in settings.rings) {
-                    if (!ensureConnected(ring.address)) {
-                        L.w("sync skipped for ${ring.shortName}: unreachable")
-                        continue
+            val pulses = getSharedPreferences("haptics", MODE_PRIVATE)
+                .getInt(preference, pattern.pulses).coerceIn(1, 3)
+            for (ring in settings.rings) {
+                val client = clients[ring.address] ?: continue
+                if (!ring.canVibrate || !client.isConnected) continue
+                fun permitted() = valid() && alertsAllowed() &&
+                    (pattern != BuzzPattern.CALL || settings.buzzOnCalls) &&
+                    SystemClock.elapsedRealtime() - start in 0 until STALE_BUZZ_MS &&
+                    repo.isWornNow(ring.address) && state.value.ringOrNull(ring.address)?.onCharger == false
+                if (!permitted()) continue
+                repeat(pulses) { pulse ->
+                    if (!client.writeOnce(Opcodes.VIBRATE, ::permitted)) return false
+                    if (pulse == 0) {
+                        if (key != null) notificationBurst.spend()
+                        val elapsed = SystemClock.elapsedRealtime() - start
+                        updateRing(ring.address) { it.copy(metrics = it.metrics.copy(buzzMs = elapsed)) }
                     }
-                    total += syncOne(ring)
+                    if (pulse < pulses - 1) delay(280L)
                 }
-                settings.epochAnchor = clock.epoch()
-                settings.epochCalibrated = clock.isCalibrated()
-                settings.lastSyncAt = System.currentTimeMillis()
-                rederivePending()
-                state.value = state.value.copy(
-                    status = "Synced $total records",
+                return true
+            }
+            return false
+        } finally {
+            alertLock.unlock()
+        }
+    }
+
+    private fun shouldAutoSync(address: String): Boolean =
+        allowed(address) && outcome(address).due(System.currentTimeMillis(), policy.intervalMs())
+
+    /** The routine, reconnect, widget and user paths all use the same policy. Force bypasses only cadence. */
+    suspend fun syncAll(force: Boolean) {
+        if (!collecting() || !syncing.tryLock()) return
+        try {
+            if (measuring.isLocked || !collecting()) return
+            val rings = settings.rings.filter { force || shouldAutoSync(it.address) }
+            if (rings.isEmpty()) return
+            state.update { it.copy(syncing = true, status = "Syncing…") }
+            val results = mutableListOf<Pair<Ring, RingOutcome>>()
+            for (ring in rings) {
+                if (!allowed(ring.address)) break
+                syncOne(ring)
+                results += ring to outcome(ring.address)
+            }
+            if (results.isEmpty()) return
+            val all = settings.rings.map { outcome(it.address) }
+            if (all.isNotEmpty() && all.all { it.successAt > 0L && it.failure == null }) {
+                settings.lastSyncAt = all.minOf { it.successAt }
+            }
+            state.update { current ->
+                current.copy(
+                    status = results.joinToString("\n") { (ring, result) -> "${ring.shortName} · ${result.summary()}" },
                     lastSyncAt = settings.lastSyncAt,
                 )
-                if (settings.exportToHealthConnect) {
-                    // Everything is already safe in the database; a Health Connect failure must not
-                    // take the service down with it, nor skip the kinds after the one that failed.
-                    try {
-                        exportToHealthConnect()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        L.e("health connect export failed", e)
-                    }
-                }
-            } finally {
-                state.value = state.value.copy(syncing = false)
             }
+            if (clock.isCalibrated()) rederivePending()
+            if (settings.exportToHealthConnect && clock.isCalibrated() &&
+                results.any { (_, result) -> result.failure == null || result.partial }
+            ) exportPending(manual = false)
+        } finally {
+            state.update { it.copy(syncing = false) }
+            syncing.unlock()
         }
     }
 
@@ -849,56 +922,88 @@ class RingService : Service() {
         }
     }
 
-    private suspend fun exportToHealthConnect() {
-        val exported = exporter.exportAllPending(clock)
-        val sleep = exporter.exportSleep(clock)
-        val steps = exporter.migrateStepsIfPending() ?: exporter.exportSteps()
-        val temperature = if (!settings.temperatureHourlyMigrated) {
-            // Records written by earlier versions carry batch-derived ids and include
-            // room-temperature readings; the hourly ones would sit on top of them. Once,
-            // remove them and rewrite the history the new way.
-            if (exporter.deleteExportedSkinTemperature()) {
-                L.i("migrating skin temperature to hourly records")
-                val n = exporter.exportTemperature(windowMillis = null)
-                settings.temperatureHourlyMigrated = true
-                n
-            } else {
-                exporter.exportTemperature()
-            }
-        } else {
-            exporter.exportTemperature()
+    private suspend fun updatePending(address: String) {
+        try {
+            val count = exporter.pendingCountForRing(address)
+            changeOutcome(address) { it.copy(pending = count) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            changeOutcome(address) { it.copy(pending = null) }
         }
-        L.i("health connect export: $exported rows, $sleep sleep sessions, $steps step quarters, $temperature temperature hours")
     }
 
-    private suspend fun syncOne(ring: Ring): Int {
-        val client = clientFor(ring.address)
-        sessionRing = ring.address
-        val job = idleJobs.remove(ring.address)
-        job?.cancelAndJoin()
-        return try {
-            val session = SyncSession(ring.address, client, liveSink(ring.address), clock)
-            if (!session.authenticate()) {
-                L.e("auth failed for ${ring.shortName}")
-                return 0
+    private suspend fun exportPending(manual: Boolean = true) {
+        if (!settings.exportToHealthConnect || !clock.isCalibrated()) {
+            if (manual) state.update { it.copy(status = "Check time verification and export permissions") }
+            return
+        }
+        try {
+            val n = exporter.exportAllPending(clock)
+            if (manual) state.update { it.copy(status = "Exported $n local records") }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            state.update { it.copy(status = "Local readings saved. Check Health Connect and retry export.") }
+        }
+        settings.rings.forEach { updatePending(it.address) }
+    }
+
+    private suspend fun syncOne(ring: Ring) {
+        val address = ring.address
+        val client = clientFor(address)
+        var error: String? = "Interrupted"
+        var vitals = 0
+        var sport = 0
+        var sample = 0L
+        var partialData = false
+        sessionRing = address
+        changeOutcome(address) { it.copy(attemptedAt = System.currentTimeMillis(), authenticated = false) }
+        try {
+            if (!ensureConnected(address)) {
+                error = client.issue ?: if (client.connecting) "Waiting for the ring" else "Ring unreachable"
+                return
             }
-            val epochBefore = clock.epoch()
+            idleJobs.remove(address)?.cancelAndJoin()
+            updateRing(address) { it.copy(phase = LinkPhase.SYNCING) }
+            readInfo(address)
+            val stream = client.stream()
+            val session = SyncSession(address, stream, liveSink(address), clock,
+                firmware = state.value.ringOrNull(address)?.info?.firmware)
+            if (!session.authenticate()) {
+                error = "Authentication failed"
+                return
+            }
+            if (!client.current(stream)) return
+            changeOutcome(address) { it.copy(authenticated = true) }
+            val before = clock.epoch()
             val stats = session.syncHistory()
-            L.i("${ring.shortName}: ${stats.epochs} epochs, ${stats.pages} pages")
-            // Saved now, not after every ring: the pulse is matched to readings through this
-            // anchor, and the re-derivation that follows reads it from settings.
+            vitals = stats.epochs
+            sport = stats.sportIntervals
+            partialData = stats.pages > 0 || stats.quarantinedPages > 0
             settings.epochAnchor = clock.epoch()
             settings.epochCalibrated = clock.isCalibrated()
-            if (clock.epoch() != epochBefore) {
-                // Every epoch moved in time, so every pulse match stored so far is wrong.
-                L.i("epoch anchor moved; step quarters will be rebuilt")
-                settings.invalidateStepQuarters()
+            if (clock.epoch() != before) settings.invalidateStepQuarters()
+            if (stats.newestCounter > 0 && clock.isCalibrated()) {
+                val timestamp = clock.toEpochMillis(stats.newestCounter)
+                if (timestamp in 1L..System.currentTimeMillis()) sample = timestamp
             }
-            stats.epochs
+            error = when {
+                !client.current(stream) -> client.issue ?: "Link interrupted or paused"
+                !stats.complete -> stats.failure ?: "Incomplete history"
+                else -> null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            error = client.issue ?: "Bluetooth transfer interrupted"
+        } catch (_: Exception) {
+            error = "Collection failed. Check phone storage and permissions."
         } finally {
             sessionRing = null
-            delay(200)
-            startIdleLoop(ring.address)
+            changeOutcome(address) { it.finish(System.currentTimeMillis(), error, vitals, sport, sample, partialData) }
+            updateRing(address) { it.copy(phase = client.phase) }
+            if (client.isConnected && allowed(address)) startIdleLoop(address)
         }
     }
 
@@ -910,6 +1015,7 @@ class RingService : Service() {
      * measured: a ring in its charger has no finger against the sensor and would report nothing.
      */
     suspend fun measureNow(mode: LiveMode) {
+        if (!collecting()) return
         val ring = settings.rings.firstOrNull { r ->
             clientFor(r.address).isConnected && state.value.ringOrNull(r.address)?.onCharger != true
         } ?: settings.rings.firstOrNull { clientFor(it.address).isConnected }
@@ -940,9 +1046,10 @@ class RingService : Service() {
             )
             L.i("live ${mode.name} measurement on ${ring.shortName}")
 
-            val result = LiveMeasurement(client).measure(
+            val stream = client.stream()
+            val result = LiveMeasurement(stream).measure(
                 mode = mode,
-                stillConnected = { client.isConnected },
+                stillConnected = { client.current(stream) },
             ) { sample ->
                 state.value = state.value.copy(
                     measuring = Measuring(mode, ring.shortName, sample.value, sample.elapsedSeconds),
@@ -961,6 +1068,7 @@ class RingService : Service() {
             )
             L.i("live ${mode.name} result=$result")
         } finally {
+            state.update { it.copy(measuring = null) }
             measuring.unlock()
             startIdleLoop(ring.address)
         }
@@ -973,6 +1081,7 @@ class RingService : Service() {
      * your finger.
      */
     suspend fun findRing() {
+        if (!collecting()) return
         val connected = settings.rings.filter { clientFor(it.address).isConnected }
         if (connected.isEmpty()) {
             state.value = state.value.copy(status = "No ring connected")
@@ -993,60 +1102,6 @@ class RingService : Service() {
         state.value = state.value.copy(status = "Connected")
     }
 
-    /**
-     * Rewrite everything this app has put into Health Connect.
-     *
-     * Sleep and steps are deleted first and recomputed over all of history: both are derived
-     * rather than stored, and older versions derived them on a wrong basis. Recomputing only a
-     * recent window — as this once did for sleep — would have deleted every older night outright.
-     */
-    private suspend fun reExport() {
-        state.value = state.value.copy(status = "Re-exporting…")
-        val n = runCatching { exporter.reExportAll(clock) }
-            .onFailure { L.e("re-export failed", it) }
-            .getOrDefault(0)
-        // Each derived kind is deleted immediately before it is rewritten, under the same gates as
-        // the rewrite, so nothing is ever deleted that is not then written back.
-        val (sleep, steps, temperature) = rewriteDerived(fresh = true)
-        L.i("re-exported $n rows, $sleep sleep sessions, $steps step quarters, $temperature temperature hours")
-        state.value = state.value.copy(status = "Re-exported $n records, $sleep nights, $steps step quarters")
-    }
-
-    /**
-     * Write sleep, steps and temperature for the whole history.
-     *
-     * With [fresh], what this app wrote before is removed first — needed when the way a kind is
-     * derived has changed. Without it, records are only added or replaced in place by their ids.
-     */
-    private suspend fun rewriteDerived(fresh: Boolean): Triple<Int, Int, Int> {
-        if (fresh && exporter.deleteExportedSleepSessions()) L.i("removed previously exported sleep sessions")
-        val sleep = runCatching { exporter.exportSleep(clock, windowSeconds = null) }
-            .onFailure { L.e("sleep export failed", it) }.getOrDefault(0)
-        val steps = runCatching {
-            // A rewrite on the new basis is the migration, whichever runs first.
-            val migrated = if (fresh) null else exporter.migrateStepsIfPending()
-            migrated ?: run {
-                val deleted = fresh && exporter.deleteExportedSteps()
-                if (deleted) L.i("removed previously exported steps")
-                exporter.exportSteps(windowMillis = null).also { if (deleted) settings.stepsPhoneClockPending = false }
-            }
-        }.onFailure { L.e("steps export failed", it) }.getOrDefault(0)
-        if (fresh && exporter.deleteExportedSkinTemperature()) L.i("removed previously exported skin temperature")
-        val temperature = runCatching { exporter.exportTemperature(windowMillis = null) }
-            .onFailure { L.e("temperature export failed", it) }.getOrDefault(0)
-        return Triple(sleep, steps, temperature)
-    }
-
-    /** After a restore: everything waiting, plus the derived kinds over all of history. */
-    private suspend fun exportHistory() {
-        state.value = state.value.copy(status = "Writing restored history to Health Connect…")
-        val rows = runCatching { exporter.exportAllPending(clock) }
-            .onFailure { L.e("history export failed", it) }.getOrDefault(0)
-        val (sleep, steps, temperature) = rewriteDerived(fresh = false)
-        L.i("history export: $rows rows, $sleep sleep sessions, $steps step quarters, $temperature temperature hours")
-        state.value = state.value.copy(status = "Restored history written to Health Connect")
-    }
-
     // --- state ------------------------------------------------------------------------------------
 
     /**
@@ -1057,10 +1112,11 @@ class RingService : Service() {
      * holds no link at all.
      */
     private fun publishRings() {
-        state.value = state.value.copy(
+        state.value = State(
+            lastSyncAt = settings.lastSyncAt,
             rings = settings.rings.map { r ->
                 val known = state.value.ringOrNull(r.address)
-                RingState(r.address, r.name, connected = false, battery = known?.battery)
+                RingState(r.address, r.name, connected = false, battery = known?.battery, sync = outcome(r.address))
             },
         )
         updateNotification()
@@ -1068,13 +1124,18 @@ class RingService : Service() {
     }
 
     private fun updateRing(address: String, transform: (RingState) -> RingState) {
-        val current = state.value.rings
-        val existing = current.firstOrNull { it.address == address }
-            ?: RingState(address, settings.rings.firstOrNull { it.address == address }?.name ?: address)
-        state.value = state.value.copy(
-            rings = (current.filterNot { it.address == address } + transform(existing))
-                .sortedBy { it.address },
-        )
+        if (settings.rings.none { it.address == address }) return
+        val client = clients[address]
+        state.update { current ->
+            val existing = current.ringOrNull(address)
+                ?: RingState(address, settings.rings.firstOrNull { it.address == address }?.name ?: address, sync = outcome(address))
+            val changed = transform(existing)
+            val result = changed.copy(metrics = changed.metrics.copy(
+                mtu = client?.negotiatedMtu, requests = client?.requests?.get() ?: 0, retries = client?.retries?.get() ?: 0,
+                dropped = client?.drops?.get() ?: 0, wakeups = checks.get(), gaps = gapCounts[address] ?: 0,
+            ))
+            current.copy(rings = (current.rings.filterNot { it.address == address } + result).sortedBy { it.address })
+        }
         updateNotification()
         RingStatusWidget.request(this)
     }
@@ -1105,10 +1166,12 @@ class RingService : Service() {
      * be the status display. A ring that has quietly dropped off is otherwise invisible until a
      * notification fails to reach it, which is exactly the wrong moment to find out.
      */
-    private fun updateNotification() {
-        if (!notificationStarted) return
+    @Synchronized private fun updateNotification() {
+        if (!notificationStarted || stopped) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runCatching { nm.notify(NOTIFICATION_ID, buildNotification()) }
+        val previous = notificationContent
+        val notice = buildNotification()
+        if (previous != notificationContent) runCatching { nm.notify(NOTIFICATION_ID, notice) }
     }
 
     private fun buildNotification(): Notification {
@@ -1117,6 +1180,8 @@ class RingService : Service() {
         val unreachable = rings.filter { !it.connected }
 
         val title = when {
+            !collecting() -> "Collection paused"
+            rings.any { it.sync.failures >= 3 } -> "Sync delayed. Check RingLink"
             rings.isEmpty() -> "No ring configured"
             unreachable.isEmpty() -> "Rings connected"
             unreachable.size == rings.size -> "Ring unreachable"
@@ -1137,6 +1202,7 @@ class RingService : Service() {
             listOfNotNull(ring.shortName, charge, where).joinToString(" ")
         }
 
+        notificationContent = title to detail
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(detail.ifEmpty { "Open RingLink to add a ring" })
@@ -1161,6 +1227,10 @@ class RingService : Service() {
         /** The case's charge the last time this ring sat in it, kept after the ring is taken out. */
         val caseLastPercent: Int? = null,
         val caseLastSeenAt: Long? = null,
+        val phase: LinkPhase = LinkPhase.DISCONNECTED,
+        val sync: RingOutcome = RingOutcome(),
+        val metrics: LinkMetrics = LinkMetrics(),
+        val recovery: String? = null,
     ) {
         /** In the case right now, as opposed to merely remembered. */
         val docked: Boolean get() = caseBattery != null
@@ -1216,30 +1286,18 @@ class RingService : Service() {
         /** How long to wait for the ring to answer a state request. */
         private const val TELEMETRY_WAIT_MS = 6_000L
 
-        /**
-         * Connected but silent for this long means the ring has stopped reporting. Descriptors
-         * normally come every 30-60 s, so this is several missed ones, not one late one.
-         */
-        private const val TELEMETRY_STALE_MS = 3 * 60_000L
-        private const val STATE_REQUEST_GAP_MS = 10_000L
         private const val MEASURE_WAIT_MS = 25_000L
         private const val STATE_REPLY_WAIT_MS = 3_000L
         /** Gaps between requests after a ring changes hands: at once, then as a finger warms it. */
         private val SETTLE_REQUESTS_MS = longArrayOf(0, 15_000, 30_000, 45_000, 90_000)
-        private const val RSSI_EVERY_MS = 20_000L
         private const val REDERIVE_MARGIN_MS = 45 * 60_000L
 
-        /** A sync used only to wake a silent ring, at most this often. */
-        private const val FALLBACK_SYNC_MIN_GAP_MS = 30 * 60_000L
-        private const val MIN_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000L
-        private const val STALE_BUZZ_MS = 15_000L
-        private const val WATCHDOG_INTERVAL_MS = 45_000L
+        private const val STALE_BUZZ_MS = 4_000L
         /** Gap between buzzes while the phone is ringing. */
         private const val CALL_ALERT_INTERVAL_MS = 3_000L
 
         /** A backstop, in case the end of a call is ever missed. */
         private const val MAX_CALL_ALERT_MS = 90_000L
-        private const val LED_ON_MS = 400L
         private const val FIND_BLINKS = 6
         private const val FIND_ON_MS = 500L
         private const val FIND_OFF_MS = 400L
@@ -1251,43 +1309,70 @@ class RingService : Service() {
         val state = MutableStateFlow(State())
         val observable: StateFlow<State> get() = state
 
-        /** Get fresh state from the rings, starting the service if it is not there to do it. */
+        private fun hasBluetooth(context: Context) = Build.VERSION.SDK_INT < 31 ||
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+        fun applyPolicy(context: Context) {
+            SyncWorker.schedule(context)
+            val policy = CollectionPolicy(context)
+            if (!policy.canConnect() || !hasBluetooth(context) || Settings(context).rings.isEmpty()) {
+                instance?.halt()
+                context.stopService(Intent(context, RingService::class.java))
+                RecoveryNotice.clear(context)
+                state.update { it.copy(
+                    syncing = false, measuring = null, status = "Disconnected",
+                    rings = it.rings.map { ring -> ring.copy(connected = false, phase = LinkPhase.DISCONNECTED,
+                        sync = ring.sync.copy(authenticated = false)) },
+                ) }
+                return
+            }
+            if (!policy.canCollect()) instance?.protectSleep()
+            start(context)
+        }
+
         fun refresh(context: Context, reason: String) {
-            val running = instance
-            when {
-                running != null -> running.refreshStatus(reason)
-                Settings(context).rings.isNotEmpty() ->
-                    runCatching { start(context, ACTION_REFRESH) }.onFailure { L.w("could not start to refresh: $it") }
+            if (!CollectionPolicy(context).canCollect() || !hasBluetooth(context)) return
+            instance?.refreshStatus(reason) ?: start(context, ACTION_REFRESH)
+        }
+
+        private fun launchService(context: Context, intent: Intent) {
+            val policy = CollectionPolicy(context)
+            if (!policy.canConnect() || !hasBluetooth(context) || Settings(context).rings.isEmpty()) return
+            if (intent.action != null && !policy.canCollect()) return
+            try {
+                context.startForegroundService(intent)
+            } catch (_: RuntimeException) {
+                RecoveryNotice.show(context)
             }
         }
 
         fun start(context: Context, action: String? = null) {
-            // Without it the service cannot go foreground as a connected device and takes the
-            // whole app down with it — before the app could ask for the permission.
-            if (Build.VERSION.SDK_INT >= 31 &&
-                context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-            ) {
-                L.w("service not started: Bluetooth permission not granted")
+            if (action == ACTION_REEXPORT || action == ACTION_EXPORT_HISTORY) {
+                val settings = Settings(context)
+                if (settings.exportToHealthConnect && settings.epochCalibrated) {
+                    HealthExporter(context, RingRepository(RingDatabase.get(context).dao()), settings).retry()
+                }
                 return
             }
-            val i = Intent(context, RingService::class.java).apply { this.action = action }
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(i) else context.startService(i)
+            if (action == ACTION_BUZZ) {
+                val service = instance ?: return
+                service.scope.launch { service.buzz(null) }
+                return
+            }
+            launchService(context, Intent(context, RingService::class.java).apply { this.action = action })
         }
 
         fun measure(context: Context, spo2: Boolean) {
-            val i = Intent(context, RingService::class.java).apply {
+            launchService(context, Intent(context, RingService::class.java).apply {
                 action = ACTION_MEASURE
                 if (spo2) putExtra(EXTRA_MODE, MODE_SPO2)
-            }
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(i) else context.startService(i)
+            })
         }
 
         fun buzzFor(context: Context, key: String) {
-            val i = Intent(context, RingService::class.java).apply {
-                action = ACTION_BUZZ
-                putExtra(EXTRA_KEY, key)
-            }
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(i) else context.startService(i)
+            // Notifications never wake a dead service, queue a stale buzz or start a sync.
+            val service = instance ?: return
+            if (service.collecting() && hasBluetooth(context)) service.scope.launch { service.buzz(key) }
         }
 
         fun listenerComponent(context: Context) = android.content.ComponentName(

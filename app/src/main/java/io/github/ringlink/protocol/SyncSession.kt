@@ -1,6 +1,6 @@
 package io.github.ringlink.protocol
 
-import io.github.ringlink.L
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeout
@@ -21,8 +21,7 @@ interface RingTransport {
  * not stored is gone permanently. Testers lost whole nights of history to exactly this.
  */
 interface RecordSink {
-    suspend fun onEpochs(channel: Int, records: List<EpochRecord>)
-    suspend fun onSport(records: List<SportRecord>)
+    suspend fun commitPage(page: HistoryPage): PageReceipt
     suspend fun onDescriptor(descriptor: Descriptor)
 }
 
@@ -32,14 +31,12 @@ data class SyncStats(
     val pages: Int = 0,
     val newestCounter: Long = 0,
     val channelsDrained: Int = 0,
+    val replayedPages: Int = 0,
+    val quarantinedPages: Int = 0,
+    val failure: String? = null,
+    val complete: Boolean = false,
 ) {
-    operator fun plus(o: SyncStats) = SyncStats(
-        epochs + o.epochs,
-        sportIntervals + o.sportIntervals,
-        pages + o.pages,
-        maxOf(newestCounter, o.newestCounter),
-        channelsDrained + o.channelsDrained,
-    )
+    fun failed(reason: String) = copy(failure = reason, complete = false)
 }
 
 /**
@@ -55,6 +52,7 @@ class SyncSession(
     private val sink: RecordSink,
     private val clock: RingClock,
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val firmware: String? = null,
 ) {
 
     suspend fun authenticate(): Boolean {
@@ -67,90 +65,101 @@ class SyncSession(
     }
 
     suspend fun syncHistory(channels: IntArray = Opcodes.HISTORY_CHANNELS): SyncStats {
-        var total = SyncStats()
+        if (channels.isEmpty()) return SyncStats(failure = "No channels requested")
+        val drain = Drain()
         for (channel in channels) {
-            total += drainChannel(channel)
+            val failure = try {
+                val done = withTimeoutOrNull(CHANNEL_BUDGET_MS) { drain.channel(channel) }
+                when {
+                    done == null -> "Channel timed out"
+                    done.isEmpty() -> null
+                    else -> done
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Do not expose raw packet contents, addresses or database errors in status text.
+                "Ring disconnected or Bluetooth write failed"
+            }
+            if (failure != null) return drain.stats.failed(failure)
+            drain.stats = drain.stats.copy(channelsDrained = drain.stats.channelsDrained + 1)
         }
-        if (total.newestCounter > 0 && clock.calibrate(total.newestCounter, now())) {
-            // Anchor moved; timestamps of everything just stored are re-derived on read.
-        }
-        return total
+        if (drain.stats.quarantinedPages > 0) return drain.stats.failed("History pages quarantined")
+        // Only complete vital pages can substantiate an anchor. Sport and optical clocks are separate.
+        if (drain.newestVital > 0) clock.calibrate(drain.newestVital, drain.newestReceivedAt)
+        return drain.stats.copy(complete = true)
     }
 
-    private suspend fun drainChannel(channel: Int): SyncStats {
-        L.i("channel 0x%02x: opening".format(channel))
-        transport.write(Opcodes.syncOpen(clock.cursorForNow(now()), channel))
-        val openAck = awaitFrame(Opcodes.RESP_SYNC_OPEN, OPEN_TIMEOUT_MS)
-        // byte[1] == 0xff means the resume pointer is already at the end: nothing to drain.
-        if (openAck != null && openAck.size > 1 && (openAck[1].toInt() and 0xff) == 0xff) {
-            return SyncStats(channelsDrained = 1)
-        }
-        transport.write(Opcodes.FETCH)
+    /** Keep counts of durable rows even when the next write, including the ACK, fails. */
+    private inner class Drain {
+        var stats = SyncStats()
+        var newestVital = 0L
+        var newestReceivedAt = 0L
 
-        var stats = SyncStats(channelsDrained = 1)
-        var quietTicks = 0
-        var lastDescriptor: ByteArray? = null
-        val deadline = System.currentTimeMillis() + CHANNEL_BUDGET_MS
-
-        while (System.currentTimeMillis() < deadline) {
-            val frame = withTimeoutOrNull(TICK_MS) { transport.incoming.receive() }
-            if (frame == null) {
-                quietTicks++
-                // A lost 0x50 shouldn't hang the sync, but don't give up before data starts either.
-                val cap = if (stats.pages == 0) QUIET_TICKS_BEFORE_DATA else QUIET_TICKS_AFTER_DATA
-                if (quietTicks >= cap) break
-                continue
+        /** Empty reason denotes an explicit end or a confirmed empty channel. */
+        suspend fun channel(channel: Int): String {
+            transport.write(Opcodes.syncOpen(clock.cursorForNow(now()), channel))
+            val open = awaitFrame(Opcodes.RESP_SYNC_OPEN, OPEN_TIMEOUT_MS) ?: return "Missing channel reply"
+            if (open.size < 4 || !Frame.isValid(open)) return "Invalid channel reply"
+            when (open[1].toInt() and 0xff) {
+                0xff -> return ""
+                0 -> Unit
+                else -> return "Channel refused"
             }
-            quietTicks = 0
-            if (!Frame.isValid(frame)) continue
-
-            when (frame[0].toInt() and 0xff) {
-                Opcodes.RESP_PAGE_4C -> {
-                    val records = Pages.epochs(frame)
-                    // Persist BEFORE acking: the ack is irreversible.
-                    L.d("page 0x4c: ${records.size} epochs, remaining=${Pages.remaining(frame)}")
-                    sink.onEpochs(channel, records)
-                    transport.write(Opcodes.ACK_4C)
-                    stats = stats + SyncStats(
-                        epochs = records.size,
-                        pages = 1,
-                        newestCounter = records.maxOfOrNull { it.counter } ?: 0,
-                    )
-                }
-                Opcodes.RESP_PAGE_4D -> {
-                    val records = Pages.sport(frame)
-                    sink.onSport(records)
-                    transport.write(Opcodes.ACK_4D)
-                    stats = stats + SyncStats(
-                        sportIntervals = records.size,
-                        pages = 1,
-                        newestCounter = records.maxOfOrNull { it.counter } ?: 0,
-                    )
-                }
-                Opcodes.RESP_PAGE_47 -> {
-                    // Sparse perfusion trend: nothing worth storing, but it must still be acked.
-                    // Its counters deliberately do NOT feed newestCounter — this page is the least
-                    // trustworthy thing we parse, and letting it drive clock calibration once
-                    // dragged every timestamp four hours out.
-                    transport.write(Opcodes.ACK_47)
-                    stats = stats + SyncStats(pages = 1)
-                }
-                Opcodes.RESP_HEARTBEAT -> transport.write(Opcodes.HEARTBEAT_ACK)
-                Opcodes.RESP_DESCRIPTOR_FETCH, Opcodes.RESP_DESCRIPTOR_QUERY -> {
-                    Descriptor.parse(frame)?.let { sink.onDescriptor(it) }
-                    // Only re-kick the stream on a genuinely new header, or we loop forever.
-                    if (lastDescriptor == null || !frame.contentEquals(lastDescriptor)) {
-                        lastDescriptor = frame.copyOf()
-                        transport.write(Opcodes.FETCH)
+            transport.write(Opcodes.FETCH)
+            var lastDescriptor: ByteArray? = null
+            var started = false
+            while (true) {
+                val wait = if (started) AFTER_PAGE_MS else BEFORE_PAGE_MS
+                val frame = withTimeoutOrNull(wait) { transport.incoming.receive() }
+                    ?: return "Missing end of history"
+                if (frame.isEmpty()) return "Empty Bluetooth frame"
+                val opcode = frame[0].toInt() and 0xff
+                if (opcode == Opcodes.RESP_PAGE_4C || opcode == Opcodes.RESP_PAGE_4D ||
+                    opcode == Opcodes.RESP_PAGE_47
+                ) {
+                    val page = HistoryPage.decode(frame, channel, now() * 1000, firmware, clock)
+                    val receipt = try {
+                        sink.commitPage(page)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        return "Could not save history. Check available storage"
                     }
+                    stats = stats.copy(
+                        pages = stats.pages + 1,
+                        replayedPages = stats.replayedPages + if (receipt.replay) 1 else 0,
+                        quarantinedPages = stats.quarantinedPages + if (page.quarantine != null) 1 else 0,
+                        epochs = stats.epochs + receipt.epochs,
+                        sportIntervals = stats.sportIntervals + receipt.sport,
+                        newestCounter = maxOf(stats.newestCounter, page.newestCounter),
+                    )
+                    if (page.newestVital > newestVital) {
+                        newestVital = page.newestVital
+                        newestReceivedAt = page.receivedAt / 1000
+                    }
+                    // Never acknowledge a corrupted transmission. A structurally unknown but
+                    // checksummed page can be handed off only after its full bytes are recoverable.
+                    if (!Frame.isValid(frame)) return "Damaged history page"
+                    transport.write(checkNotNull(Opcodes.ackFor(opcode)))
+                    started = true
+                    continue
                 }
-                Opcodes.RESP_END_OF_HISTORY -> {
-                    L.i("channel 0x%02x: end of history".format(channel))
-                    return stats
+                if (!Frame.isValid(frame)) return "Invalid Bluetooth reply"
+                when (opcode) {
+                    Opcodes.RESP_HEARTBEAT -> transport.write(Opcodes.HEARTBEAT_ACK)
+                    Opcodes.RESP_DESCRIPTOR_FETCH, Opcodes.RESP_DESCRIPTOR_QUERY -> {
+                        Descriptor.parse(frame)?.let { sink.onDescriptor(it) }
+                        if (lastDescriptor == null || !frame.contentEquals(lastDescriptor)) {
+                            lastDescriptor = frame.copyOf()
+                            transport.write(Opcodes.FETCH)
+                        }
+                    }
+                    // A single 0x50 byte also passes the generic checksum exemption.
+                    Opcodes.RESP_END_OF_HISTORY -> return if (frame.size >= 9) "" else "Short end of history"
                 }
             }
         }
-        return stats
     }
 
     /** Wait for a specific response id, discarding unrelated frames that arrive first. */
@@ -170,9 +179,8 @@ class SyncSession(
     private companion object {
         const val AUTH_TIMEOUT_MS = 4_000L
         const val OPEN_TIMEOUT_MS = 4_000L
-        const val TICK_MS = 1_000L
-        const val QUIET_TICKS_BEFORE_DATA = 12
-        const val QUIET_TICKS_AFTER_DATA = 3
+        const val BEFORE_PAGE_MS = 12_000L
+        const val AFTER_PAGE_MS = 3_000L
         const val CHANNEL_BUDGET_MS = 180_000L
     }
 }

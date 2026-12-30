@@ -3,6 +3,9 @@ package io.github.ringlink.backup
 import io.github.ringlink.data.DeviceStateEntity
 import io.github.ringlink.data.EpochEntity
 import io.github.ringlink.data.SportEntity
+import io.github.ringlink.data.RawHistory
+import io.github.ringlink.protocol.HistoryPage
+import io.github.ringlink.protocol.RingClock
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -19,7 +22,10 @@ private class FakeSource(
     val states: List<DeviceStateEntity>,
     val sport: List<SportEntity>,
     val settings: String,
+    val raw: List<RawHistory> = emptyList(),
 ) : BackupSource {
+    override suspend fun rawAfter(after: String, limit: Int) =
+        raw.filter { it.id > after }.sortedBy { it.id }.take(limit)
     override suspend fun epochsAfter(afterRing: String, afterCounter: Long, limit: Int) =
         epochs.sortedWith(compareBy({ it.ringId }, { it.counter }))
             .filter { it.ringId > afterRing || (it.ringId == afterRing && it.counter > afterCounter) }
@@ -83,6 +89,53 @@ class BackupRoundTripTest {
             assertEquals(sport, b.lines(BackupFormat.SPORT).map(BackupFormat::decodeSport).toList())
             assertEquals(epochs.size.toLong(), b.manifest.rows(BackupFormat.EPOCHS))
         }
+    }
+
+    @Test fun `quarantined history survives backup pagination and manifest verification`() = runTest {
+        val raw = (1..280).map { i ->
+            val bytes = byteArrayOf(0x4c, 0, 0, (i / 256).toByte(), i.toByte(), 0)
+            val page = HistoryPage.decode(bytes, 0, 1_787_949_253_000L, null, RingClock())
+            RawHistory.from("A", page)
+        }
+        val source = FakeSource(emptyList(), emptyList(), emptyList(), settings, raw)
+        val file = File.createTempFile("raw-history", ".zip")
+        try {
+            file.outputStream().use { BackupWriter(source, "test").write(it, now = 1L) }
+            BackupFile.fromFile(file).use { backup ->
+                assertTrue(backup.problems().isEmpty())
+                assertEquals(280L, backup.manifest.rows(BackupFormat.HISTORY))
+                val restored = backup.lines(BackupFormat.HISTORY).map(BackupFormat::decodeRaw).toList()
+                assertTrue(restored.all { it.quarantine != null })
+                assertEquals(raw.map { it.id }.sorted(), restored.map { it.id })
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun `invalid or mismatched time origins fail preflight even with valid file hashes`() = runTest {
+        suspend fun checkArchive(anchor: Long, raw: List<RawHistory> = emptyList()): List<String> {
+            val encoded = """{"ringlink":{"epoch_anchor":{"t":"l","v":$anchor}}}"""
+            val source = FakeSource(emptyList(), emptyList(), emptyList(), encoded, raw)
+            val file = File.createTempFile("timeline", ".zip")
+            try {
+                file.outputStream().use { BackupWriter(source, "test").write(it, now = 1L) }
+                return BackupFile.fromFile(file).use { it.problems() }
+            } finally {
+                file.delete()
+            }
+        }
+        val alt = RingClock.ALTERNATE_EPOCH
+        val base = RingClock.DEFAULT_EPOCH
+        assertTrue(checkArchive(alt).isEmpty())
+        assertTrue(checkArchive(base + 3600).isNotEmpty())
+        val page = HistoryPage.decode(byteArrayOf(0x4c, 0, 0, 0x4c), 0, 1L, null, RingClock())
+        val rows = listOf(RawHistory.from("test", page))
+        assertTrue(checkArchive(base, rows).isEmpty())
+        assertTrue(checkArchive(alt, rows).isNotEmpty())
+        SettingsSnapshot.checkMerge(alt, base, false)
+        SettingsSnapshot.checkMerge(base, base, true)
+        assertTrue(runCatching { SettingsSnapshot.checkMerge(alt, base, true) }.exceptionOrNull() is BackupException)
     }
 
     /** A cloud folder that had not finished syncing: the file simply ends early. */

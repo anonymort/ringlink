@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.withTransaction
 import io.github.ringlink.BuildConfig
 import io.github.ringlink.L
+import io.github.ringlink.protocol.RingClock
+import io.github.ringlink.data.RawHistory
 import io.github.ringlink.data.RingDao
 import io.github.ringlink.data.SportEntity
 import io.github.ringlink.data.EpochEntity
@@ -31,6 +33,7 @@ import java.util.zip.ZipOutputStream
  */
 /** Where a backup's contents come from — the database in the app, a fake in tests. */
 interface BackupSource {
+    suspend fun rawAfter(after: String, limit: Int): List<RawHistory> = emptyList()
     /** Pages in primary-key order: by ring, then counter. */
     suspend fun epochsAfter(afterRing: String, afterCounter: Long, limit: Int): List<EpochEntity>
     /** Pages in primary-key order: by ring, then time. */
@@ -48,6 +51,7 @@ class AppBackupSource(private val context: Context) : BackupSource {
         dao.epochsAfter(afterRing, afterCounter, limit)
     override suspend fun deviceStatesAfter(afterRing: String, afterAt: Long, limit: Int) =
         dao.deviceStatesAfter(afterRing, afterAt, limit)
+    override suspend fun rawAfter(after: String, limit: Int) = dao.rawAfter(after, limit)
     override suspend fun allSport() = dao.allSport()
     override suspend fun allWeather() = dao.weatherBetween(Long.MIN_VALUE, Long.MAX_VALUE)
     // Compact on purpose: every entry is checked line by line on restore, and an indented
@@ -101,6 +105,15 @@ class BackupWriter(private val source: BackupSource, private val appVersion: Str
         }
         files[BackupFormat.WEATHER] = entry(zip, BackupFormat.WEATHER) { emit ->
             source.allWeather().forEach { emit(BackupFormat.encode(it)) }
+        }
+        files[BackupFormat.HISTORY] = entry(zip, BackupFormat.HISTORY) { emit ->
+            var after = ""
+            while (true) {
+                val batch = source.rawAfter(after, 256)
+                if (batch.isEmpty()) break
+                batch.forEach { emit(BackupFormat.encode(it)) }
+                after = batch.last().id
+            }
         }
         val settings = source.settingsJson()
         files[BackupFormat.SETTINGS] = entry(zip, BackupFormat.SETTINGS) { emit -> emit(settings) }
@@ -179,7 +192,8 @@ class BackupFile private constructor(private val file: File, private val deleteO
             out += "It was made by a newer version of RingLink (format ${manifest.formatVersion}); update the app first."
             return out
         }
-        for (required in BackupFormat.TABLES + BackupFormat.SETTINGS) {
+        val history = if (manifest.formatVersion >= 2) listOf(BackupFormat.HISTORY) else emptyList()
+        for (required in BackupFormat.TABLES + BackupFormat.SETTINGS + history) {
             if (required !in manifest.files) out += "$required is not listed in the manifest."
         }
         for ((name, info) in manifest.files) {
@@ -202,8 +216,29 @@ class BackupFile private constructor(private val file: File, private val deleteO
             if (lines != info.rows) out += "$name has $lines rows, the manifest says ${info.rows}."
             if (digest.digest().toHex() != info.sha256) out += "$name does not match its checksum."
         }
+        if (out.isEmpty()) {
+            try {
+                val origin = recordAnchor()
+                if (manifest.formatVersion >= 2) {
+                    for (line in lines(BackupFormat.HISTORY)) {
+                        val raw = BackupFormat.decodeRaw(line)
+                        if (raw.recordAnchor != origin || raw.cursorAnchor != RingClock.CURSOR_EPOCH) {
+                            out += "History pages and settings use incompatible time origins. Keep the original file."
+                            break
+                        }
+                    }
+                }
+            } catch (e: BackupException) {
+                out += e.message ?: "Unsupported record time origin."
+            } catch (_: Exception) {
+                out += "The backup contains invalid settings or history pages."
+            }
+        }
         return out
     }
+
+    internal fun recordAnchor(): Long =
+        SettingsSnapshot.recordAnchor(JSONObject(requireNotNull(text(BackupFormat.SETTINGS))))
 
     fun lines(name: String): Sequence<String> {
         val entry = zip.getEntry(name) ?: return emptySequence()
@@ -273,8 +308,23 @@ class Restorer(private val context: Context) {
     private val db = RingDatabase.get(context)
     private val dao = db.dao()
 
+    /** Check on preview and again on confirmation. Removing a ring leaves its rows in Room. */
+    suspend fun problems(backup: BackupFile): List<String> {
+        val issues = backup.problems()
+        if (issues.isNotEmpty()) return issues
+        val local = Settings(context)
+        val occupied = local.rings.isNotEmpty() || dao.countEpochs() > 0L ||
+            dao.countSport() > 0L || dao.rawAfter("", 1).isNotEmpty() || dao.countDeviceStates() > 0L
+        return try {
+            SettingsSnapshot.checkMerge(backup.recordAnchor(), local.epochAnchor, occupied)
+            emptyList()
+        } catch (e: BackupException) {
+            listOf(e.message ?: "Incompatible record time origins.")
+        }
+    }
+
     suspend fun restore(backup: BackupFile): RestoreReport {
-        val problems = backup.problems()
+        val problems = problems(backup)
         if (problems.isNotEmpty()) throw BackupException(problems.joinToString(" "))
 
         // Settings first: quick, and if the restore is interrupted part-way, at least the rings
@@ -286,6 +336,12 @@ class Restorer(private val context: Context) {
         val epochsBefore = dao.countEpochs()
         val statesBefore = dao.countDeviceStates()
         val sportBefore = dao.countSport()
+
+        if (backup.manifest.formatVersion >= 2) {
+            backup.lines(BackupFormat.HISTORY).map(BackupFormat::decodeRaw).chunked(256).forEach { chunk ->
+                dao.insertRaw(chunk)
+            }
+        }
 
         backup.lines(BackupFormat.EPOCHS).map(BackupFormat::decodeEpoch).chunked(CHUNK).forEach { chunk ->
             db.withTransaction { dao.upsertEpochs(chunk) }
