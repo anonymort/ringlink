@@ -1,5 +1,6 @@
 package io.github.ringlink.ble
 
+import io.github.ringlink.protocol.SessionFailure
 import java.util.Locale
 
 enum class LinkPhase {
@@ -58,6 +59,8 @@ data class RingOutcome(
             partial = error != null && partialData,
         )
 
+    val sessionFailed: Boolean get() = SessionFailure.values().any { it.detail == failure }
+
     fun summary(): String = buildString {
         append(when {
             failure != null -> (if (partial) "Partial" else "Failed") + " · " + failure
@@ -68,7 +71,7 @@ data class RingOutcome(
         append(" · $epochs vital epochs · $sport sport intervals")
         append(" · pending ${pending ?: "unknown"}")
         if (authenticated) append(" · authenticated")
-        if (failures >= 3) append(" · check Nearby devices, Bluetooth and the official app")
+        if (failures >= 3 && !sessionFailed) append(" · check Nearby devices, Bluetooth and the official app")
     }
 }
 

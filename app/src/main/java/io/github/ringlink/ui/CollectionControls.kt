@@ -49,6 +49,7 @@ internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiSt
     val selected = ui.rings.isNotEmpty()
     val live = state.rings.filter { r -> ui.rings.any { it.address == r.address } }
     val ready = active && live.any { it.connected }
+    val failed = live.filter { it.connected && it.sync.failure != null }
     val phase = live.firstOrNull { !it.connected }?.phase ?: LinkPhase.DISCONNECTED
     val busy = phase in listOf(LinkPhase.CONNECTING, LinkPhase.DISCOVERING, LinkPhase.SUBSCRIBING)
     val official = "com.gdjztech.ringconn"
@@ -72,7 +73,9 @@ internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiSt
         conflict && !ready -> "Release the ring from RingConn"
         hold -> "Sleep protection is on"
         !active -> "Ready to connect"
-        state.syncing -> "Saving history"
+        state.syncing -> "Syncing with the ring…"
+        ready && failed.isNotEmpty() -> "Bluetooth connected · sync failed"
+        ready && live.none { it.connected && it.sync.successAt > 0 } -> "Bluetooth connected · awaiting first sync"
         ready -> "Connected to RingLink"
         else -> Handover.label(phase)
     }
@@ -85,6 +88,15 @@ internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiSt
             Button(onClick = { open(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)) }) { Text("Open Bluetooth settings") }
         } else {
             if (selected) Text(ui.rings.joinToString { it.name })
+            if (ready && !state.syncing && failed.isNotEmpty()) {
+                failed.forEach { Text("${it.name} · ${it.sync.failure}") }
+                if (failed.any { it.sync.sessionFailed }) {
+                    Text("The last attempt stopped before reading history. Keep the ring paired and close to the phone. If this repeats, pause RingLink and use RingConn to protect your history.")
+                }
+                Button(onClick = { vm.syncNow() }, enabled = state.measuring == null) {
+                    Text(if (devices.size > 1) "Retry sync for all rings" else "Retry sync")
+                }
+            }
             if (!selected || more) {
                 Text("Select your existing ring first. This saves it here without reading history or changing the pairing.")
                 val available = ui.candidates + ui.discovered.filter { it.address !in devices }.map { BondedRing(it.name, it.address, bonded = false) }
@@ -139,7 +151,7 @@ internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiSt
             }
             if (selected) TextButton(onClick = { more = !more }) { Text(if (more) "Hide device list" else "Choose another ring") }
             if (!ready && !busy && notice.isNotEmpty()) Text(notice)
-            TextButton(onClick = { vm.refresh(); tick++; notice = "Bluetooth status refreshed" }) { Text("Check again") }
+            if (!ready) TextButton(onClick = { vm.refresh(); tick++; notice = "Bluetooth status refreshed" }) { Text("Check again") }
         }
         if (active) OutlinedButton(onClick = { policy.allow(false); changed() }) { Text("Pause and disconnect") }
         val next = window.nextChange(ZonedDateTime.now())

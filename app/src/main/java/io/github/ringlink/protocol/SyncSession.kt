@@ -1,9 +1,7 @@
 package io.github.ringlink.protocol
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Moves bytes to and from the ring. Implemented over BLE in production, faked in tests. */
@@ -23,6 +21,12 @@ interface RingTransport {
 interface RecordSink {
     suspend fun commitPage(page: HistoryPage): PageReceipt
     suspend fun onDescriptor(descriptor: Descriptor)
+}
+
+enum class SessionFailure(val detail: String) {
+    NO_REPLY("A1 · No initial status reply within 10 seconds"),
+    SHORT_REPLY("A2 · Incomplete initial status reply"),
+    NO_CONFIRMATION("A3 · No session confirmation within 10 seconds"),
 }
 
 data class SyncStats(
@@ -55,13 +59,15 @@ class SyncSession(
     private val firmware: String? = null,
 ) {
 
-    suspend fun authenticate(): Boolean {
+    /** Null means the session opened. Silence alone cannot establish rejection. */
+    suspend fun openSession(): SessionFailure? {
         transport.write(Opcodes.STATUS_HELLO)
-        val challengeFrame = awaitFrame(Opcodes.RESP_STATUS, AUTH_TIMEOUT_MS) ?: return false
-        if (challengeFrame.size < 3) return false
+        val challengeFrame = awaitFrame(Opcodes.RESP_STATUS, AUTH_TIMEOUT_MS)
+            ?: return SessionFailure.NO_REPLY
+        if (challengeFrame.size < 3) return SessionFailure.SHORT_REPLY
         transport.write(RingAuth.replyTo(challengeFrame, macAddress))
-        // The ring answers the reply with another 0x81; absence means the answer was rejected.
-        return awaitFrame(Opcodes.RESP_STATUS, AUTH_TIMEOUT_MS) != null
+        awaitFrame(Opcodes.RESP_STATUS, AUTH_TIMEOUT_MS) ?: return SessionFailure.NO_CONFIRMATION
+        return null
     }
 
     suspend fun syncHistory(channels: IntArray = Opcodes.HISTORY_CHANNELS): SyncStats {
@@ -163,8 +169,8 @@ class SyncSession(
     }
 
     /** Wait for a specific response id, discarding unrelated frames that arrive first. */
-    private suspend fun awaitFrame(responseId: Int, timeoutMs: Long): ByteArray? = try {
-        withTimeout(timeoutMs) {
+    private suspend fun awaitFrame(responseId: Int, timeoutMs: Long): ByteArray? =
+        withTimeoutOrNull(timeoutMs) {
             var result: ByteArray? = null
             while (result == null) {
                 val f = transport.incoming.receive()
@@ -172,12 +178,9 @@ class SyncSession(
             }
             result
         }
-    } catch (_: TimeoutCancellationException) {
-        null
-    }
 
     private companion object {
-        const val AUTH_TIMEOUT_MS = 4_000L
+        const val AUTH_TIMEOUT_MS = 10_000L
         const val OPEN_TIMEOUT_MS = 4_000L
         const val BEFORE_PAGE_MS = 12_000L
         const val AFTER_PAGE_MS = 3_000L

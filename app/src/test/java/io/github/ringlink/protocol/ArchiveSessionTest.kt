@@ -4,6 +4,10 @@ import io.github.ringlink.data.RawHistory
 import io.github.ringlink.backup.BackupFormat
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import io.github.ringlink.ble.RingOutcome
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.IOException
@@ -58,6 +62,47 @@ class ArchiveSessionTest {
 
     private fun session(link: Link, clock: RingClock = RingClock()) =
         SyncSession("test", link, link.journal, clock, { now }, "FR05-test")
+
+    private fun attempt(link: Link) =
+        SyncSession("00:00:00:00:00:00", link, link.journal, RingClock())
+
+    @Test fun silentRingDoesNotSuggestBluetoothPermissions() = runTest {
+        val link = Link(Journal())
+        val failure = attempt(link).openSession()
+        assertEquals(SessionFailure.NO_REPLY, failure)
+        val outcome = RingOutcome(failure = failure?.detail, failures = 3)
+        assertTrue(outcome.sessionFailed)
+        assertFalse(outcome.summary().contains("Nearby"))
+        assertTrue(link.acks.isEmpty())
+    }
+
+    @Test fun shortStatusStopsSession() = runTest {
+        val link = Link(Journal(), byteArrayOf(Opcodes.RESP_STATUS.toByte()))
+        assertEquals(SessionFailure.SHORT_REPLY, attempt(link).openSession())
+        assertTrue(link.acks.isEmpty())
+    }
+
+    @Test fun missingConfirmationDiffersFromSilentRing() = runTest {
+        val link = Link(Journal(), byteArrayOf(Opcodes.RESP_STATUS.toByte(), 0, 1, 0))
+        assertEquals(SessionFailure.NO_CONFIRMATION, attempt(link).openSession())
+        assertTrue(link.acks.isEmpty())
+    }
+
+    @Test fun delayedNotificationsCanCompleteSession() = runTest {
+        val link = Link(Journal())
+        launch {
+            repeat(2) {
+                delay(5_000)
+                link.incoming.send(byteArrayOf(Opcodes.RESP_STATUS.toByte(), 0, 1, 0))
+            }
+        }
+        assertNull(attempt(link).openSession())
+        assertTrue(link.acks.isEmpty())
+    }
+
+    @Test fun parentTimeoutIsNotReportedAsSessionFailure() = runTest {
+        assertNull(withTimeoutOrNull(500) { attempt(Link(Journal())).openSession() })
+    }
 
     @Test fun allPagesCommitBeforeAckAndRoundTrip() = runTest {
         val epoch = frame(0x4c, 23)

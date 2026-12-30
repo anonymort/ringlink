@@ -114,6 +114,7 @@ class RingService : Service() {
     private val chargerWatch = ChargerWatch()
     private val lastDescriptorAt = ConcurrentHashMap<String, Long>()
     private val lastWakeAt = ConcurrentHashMap<String, Long>()
+    private val manualSync = Mutex()
     private val syncing = Mutex()
     private val measuring = Mutex()
     private var watchdogJob: Job? = null
@@ -232,7 +233,14 @@ class RingService : Service() {
                 clients.values.forEach { it.retryNow() }
                 connectAll()
             }
-            ACTION_SYNC -> scope.launch { syncAll(force = true) }
+            ACTION_SYNC -> scope.launch {
+                if (!manualSync.tryLock()) return@launch
+                try {
+                    syncAll(force = true)
+                } finally {
+                    manualSync.unlock()
+                }
+            }
             ACTION_BUZZ -> {
                 val key = intent.getStringExtra(EXTRA_KEY)
                 scope.launch { buzz(key) }
@@ -685,10 +693,11 @@ class RingService : Service() {
             idleJobs.remove(address)?.cancelAndJoin()
             val stream = client.stream()
             val session = SyncSession(address, stream, liveSink(address), clock)
-            if (!session.authenticate()) {
+            val failure = session.openSession()
+            if (failure != null) {
                 changeOutcome(address) { it.copy(authenticated = false) }
-                updateRing(address) { it.copy(recovery = "Telemetry authentication failed") }
-                L.w("Telemetry authentication failed")
+                updateRing(address) { it.copy(recovery = failure.detail) }
+                L.w(failure.detail)
                 return
             }
             if (!client.current(stream)) return
@@ -869,7 +878,9 @@ class RingService : Service() {
 
     /** The routine, reconnect, widget and user paths all use the same policy. Force bypasses only cadence. */
     suspend fun syncAll(force: Boolean) {
-        if (!collecting() || !syncing.tryLock()) return
+        if (!collecting()) return
+        // A foreground refresh can own the link when the user taps Retry.
+        if (force) syncing.lock() else if (!syncing.tryLock()) return
         try {
             if (measuring.isLocked || !collecting()) return
             val rings = settings.rings.filter { force || shouldAutoSync(it.address) }
@@ -974,8 +985,9 @@ class RingService : Service() {
             val stream = client.stream()
             val session = SyncSession(address, stream, liveSink(address), clock,
                 firmware = state.value.ringOrNull(address)?.info?.firmware)
-            if (!session.authenticate()) {
-                error = "Authentication failed"
+            val failure = session.openSession()
+            if (failure != null) {
+                error = failure.detail
                 return
             }
             if (!client.current(stream)) return
