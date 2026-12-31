@@ -284,7 +284,7 @@ class RingService : Service() {
 
     private fun clientFor(address: String): RingBleClient =
         clients.getOrPut(address) {
-            RingBleClient(this) { allowed(address) }.apply {
+            RingBleClient(this, { outcome(address).useCompatibility }) { allowed(address) }.apply {
                 onChange = { next ->
                     if (next != LinkPhase.READY) idleJobs.remove(address)?.cancel()
                     if (next == LinkPhase.READY || next == LinkPhase.BACKOFF || next == LinkPhase.DISCONNECTED) {
@@ -889,7 +889,7 @@ class RingService : Service() {
             val results = mutableListOf<Pair<Ring, RingOutcome>>()
             for (ring in rings) {
                 if (!allowed(ring.address)) break
-                syncOne(ring)
+                syncOne(ring, force)
                 results += ring to outcome(ring.address)
             }
             if (results.isEmpty()) return
@@ -964,7 +964,7 @@ class RingService : Service() {
         settings.rings.forEach { updatePending(it.address) }
     }
 
-    private suspend fun syncOne(ring: Ring) {
+    private suspend fun syncOne(ring: Ring, manual: Boolean) {
         val address = ring.address
         val client = clientFor(address)
         var error: String? = "Interrupted"
@@ -975,6 +975,13 @@ class RingService : Service() {
         sessionRing = address
         changeOutcome(address) { it.copy(attemptedAt = System.currentTimeMillis(), authenticated = false) }
         try {
+            // Only a user retry after an initial timeout replaces a live link.
+            // Keep the normal consent, sleep and per-device checks on both sides.
+            if (allowed(address) && outcome(address).rebuildForRetry(manual, client.isConnected)) {
+                idleJobs.remove(address)?.cancelAndJoin()
+                client.disconnect()
+                delay(750)
+            }
             if (!ensureConnected(address)) {
                 error = client.issue ?: if (client.connecting) "Waiting for the ring" else "Ring unreachable"
                 return
@@ -983,6 +990,9 @@ class RingService : Service() {
             updateRing(address) { it.copy(phase = LinkPhase.SYNCING) }
             readInfo(address)
             val stream = client.stream()
+            if (client.usingCompatibility) {
+                changeOutcome(address) { it.copy(compatibility = true) }
+            }
             val session = SyncSession(address, stream, liveSink(address), clock,
                 firmware = state.value.ringOrNull(address)?.info?.firmware)
             val failure = session.openSession()

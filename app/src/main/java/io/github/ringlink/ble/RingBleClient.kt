@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @SuppressLint("MissingPermission")
 class RingBleClient(
     private val context: Context,
+    private val compatibility: () -> Boolean,
     private val allowed: () -> Boolean,
 ) {
     @Volatile private var gatt: BluetoothGatt? = null
@@ -45,6 +46,8 @@ class RingBleClient(
     private var setupDeadline = 0L
     private val setupTimer = Handler(Looper.getMainLooper())
     private var pendingMtu: Runnable? = null
+    @Volatile var usingCompatibility = false
+        private set
     @Volatile var negotiatedMtu: Int? = null
         private set
     private var failures = 0
@@ -83,6 +86,10 @@ class RingBleClient(
         val timer = pendingMtu ?: return
         pendingMtu = null
         setupTimer.removeCallbacks(timer)
+        discover(g)
+    }
+
+    private fun discover(g: BluetoothGatt) {
         if (!allowed()) return disconnect()
         requests.incrementAndGet()
         if (!runCatching { g.discoverServices() }.getOrDefault(false)) fail("Discovery refused")
@@ -101,7 +108,9 @@ class RingBleClient(
                 ) {
                     transition(LinkPhase.DISCOVERING)
                     setupDeadline = SystemClock.elapsedRealtime() + 20_000
-                    negotiateMtu(g)
+                    // The upstream setup leaves packet size negotiation to Android.
+                    usingCompatibility = compatibility()
+                    if (usingCompatibility) discover(g) else negotiateMtu(g)
                 }
             }
         }

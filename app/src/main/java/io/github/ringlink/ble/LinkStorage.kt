@@ -23,6 +23,7 @@ internal class OutcomeStore(context: Context) {
         sport = prefs.getInt("$key-sport", 0),
         failure = prefs.getString("$key-reason", null),
         failures = prefs.getInt("$key-failed", 0),
+        compatibility = prefs.getBoolean("$key-compat", false),
         partial = prefs.getBoolean("$key-partial", false),
     )
 
@@ -31,6 +32,7 @@ internal class OutcomeStore(context: Context) {
             .putLong("$key-tried", result.attemptedAt).putLong("$key-finished", result.successAt)
             .putLong("$key-sample", result.newestAt).putInt("$key-vitals", result.epochs)
             .putInt("$key-sport", result.sport).putString("$key-reason", result.failure)
+            .putBoolean("$key-compat", result.compatibility)
             .putInt("$key-failed", result.failures).putBoolean("$key-partial", result.partial)
             .apply()
     }

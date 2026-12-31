@@ -24,7 +24,8 @@ interface RecordSink {
 }
 
 enum class SessionFailure(val detail: String) {
-    NO_REPLY("A1 · No initial status reply within 10 seconds"),
+    NO_REPLY("A1a · No ring notifications in 10 seconds"),
+    OTHER_TRAFFIC("A1b · Notifications received but no initial status in 10 seconds"),
     SHORT_REPLY("A2 · Incomplete initial status reply"),
     NO_CONFIRMATION("A3 · No session confirmation within 10 seconds"),
 }
@@ -62,8 +63,9 @@ class SyncSession(
     /** Null means the session opened. Silence alone cannot establish rejection. */
     suspend fun openSession(): SessionFailure? {
         transport.write(Opcodes.STATUS_HELLO)
-        val challengeFrame = awaitFrame(Opcodes.RESP_STATUS, AUTH_TIMEOUT_MS)
-            ?: return SessionFailure.NO_REPLY
+        var sawTraffic = false
+        val challengeFrame = awaitFrame(Opcodes.RESP_STATUS, AUTH_TIMEOUT_MS) { sawTraffic = true }
+            ?: return if (sawTraffic) SessionFailure.OTHER_TRAFFIC else SessionFailure.NO_REPLY
         if (challengeFrame.size < 3) return SessionFailure.SHORT_REPLY
         transport.write(RingAuth.replyTo(challengeFrame, macAddress))
         awaitFrame(Opcodes.RESP_STATUS, AUTH_TIMEOUT_MS) ?: return SessionFailure.NO_CONFIRMATION
@@ -169,12 +171,12 @@ class SyncSession(
     }
 
     /** Wait for a specific response id, discarding unrelated frames that arrive first. */
-    private suspend fun awaitFrame(responseId: Int, timeoutMs: Long): ByteArray? =
+    private suspend fun awaitFrame(responseId: Int, timeoutMs: Long, onOther: () -> Unit = {}): ByteArray? =
         withTimeoutOrNull(timeoutMs) {
             var result: ByteArray? = null
             while (result == null) {
                 val f = transport.incoming.receive()
-                if (f.isNotEmpty() && (f[0].toInt() and 0xff) == responseId) result = f
+                if (f.isNotEmpty() && (f[0].toInt() and 0xff) == responseId) result = f else onOther()
             }
             result
         }

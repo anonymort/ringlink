@@ -4,6 +4,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LinkPolicyTest {
+    @Test fun alpha03TimeoutSelectsCompatibilityOnNextLink() {
+        val last = RingOutcome(failure = "A1 · No initial status reply within 10 seconds")
+        assertTrue(last.useCompatibility)
+        assertTrue(last.rebuildForRetry(manual = true, connected = true))
+        assertFalse(last.rebuildForRetry(manual = false, connected = true))
+        assertFalse(last.rebuildForRetry(manual = true, connected = false))
+    }
+
+    @Test fun otherFailuresAndHealthyLinksAreLeftAlone() {
+        for (reason in listOf(null, "Ring unreachable", "A3 · No session confirmation within 10 seconds",
+                "A2 · Incomplete initial status reply", "Missing channel reply")) {
+            val last = RingOutcome(failure = reason)
+            assertFalse(last.useCompatibility)
+            assertFalse(last.rebuildForRetry(manual = true, connected = true))
+        }
+    }
+
+    @Test fun compatibleLinkSurvivesSuccessfulSyncWithoutForcedReconnection() {
+        val result = RingOutcome(compatibility = true).finish(123L, null, 1, 0, 100L, false)
+        assertTrue(result.useCompatibility)
+        assertFalse(result.rebuildForRetry(manual = true, connected = true))
+    }
+
     @Test fun failedSubscriptionAndDelayedCallbacksCannotActivateANewerLink() {
         val first = Any()
         val second = Any()

@@ -72,7 +72,24 @@ class ArchiveSessionTest {
         assertEquals(SessionFailure.NO_REPLY, failure)
         val outcome = RingOutcome(failure = failure?.detail, failures = 3)
         assertTrue(outcome.sessionFailed)
+        assertTrue(outcome.useCompatibility)
         assertFalse(outcome.summary().contains("Nearby"))
+        assertTrue(link.acks.isEmpty())
+    }
+
+    @Test fun unexpectedTrafficDiffersFromNoNotifications() = runTest {
+        val link = Link(Journal(), empty, end)
+        val failure = attempt(link).openSession()
+        assertEquals(SessionFailure.OTHER_TRAFFIC, failure)
+        assertTrue(RingOutcome(failure = failure?.detail).useCompatibility)
+        assertTrue(link.acks.isEmpty())
+        assertTrue(link.journal.pages.isEmpty())
+    }
+
+    @Test fun unrelatedNotificationBeforeValidStatusDoesNotBlockSession() = runTest {
+        val status = byteArrayOf(Opcodes.RESP_STATUS.toByte(), 0, 1, 0)
+        val link = Link(Journal(), empty, status, end, status)
+        assertNull(attempt(link).openSession())
         assertTrue(link.acks.isEmpty())
     }
 

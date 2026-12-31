@@ -45,6 +45,7 @@ data class RingOutcome(
     val failure: String? = null,
     val failures: Int = 0,
     val partial: Boolean = false,
+    val compatibility: Boolean = false,
 ) {
     fun due(now: Long, interval: Long): Boolean {
         if (failures > 0) return now < attemptedAt || now - attemptedAt >= LinkPolicy.retryMs(failures)
@@ -59,7 +60,11 @@ data class RingOutcome(
             partial = error != null && partialData,
         )
 
-    val sessionFailed: Boolean get() = SessionFailure.values().any { it.detail == failure }
+    val initialTimeout: Boolean get() = failure == "A1 · No initial status reply within 10 seconds" ||
+        failure == SessionFailure.NO_REPLY.detail || failure == SessionFailure.OTHER_TRAFFIC.detail
+    val sessionFailed: Boolean get() = initialTimeout || SessionFailure.values().any { it.detail == failure }
+    val useCompatibility: Boolean get() = compatibility || initialTimeout
+    fun rebuildForRetry(manual: Boolean, connected: Boolean) = manual && connected && initialTimeout
 
     fun summary(): String = buildString {
         append(when {

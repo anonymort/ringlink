@@ -90,11 +90,19 @@ internal fun CollectorCard(vm: MainViewModel, state: RingService.State, ui: UiSt
             if (selected) Text(ui.rings.joinToString { it.name })
             if (ready && !state.syncing && failed.isNotEmpty()) {
                 failed.forEach { Text("${it.name} · ${it.sync.failure}") }
-                if (failed.any { it.sync.sessionFailed }) {
+                if (failed.any { it.sync.initialTimeout }) {
+                    Text(if (failed.any { it.sync.initialTimeout && it.sync.compatibility })
+                        "Compatibility mode also timed out. Pause RingLink and use RingConn to protect your history."
+                    else "Retry will reconnect with Android’s default Bluetooth settings. Keep the ring paired and near the phone. A successful sync can transfer history away from RingConn.")
+                } else if (failed.any { it.sync.sessionFailed }) {
                     Text("The last attempt stopped before reading history. Keep the ring paired and close to the phone. If this repeats, pause RingLink and use RingConn to protect your history.")
                 }
                 Button(onClick = { vm.syncNow() }, enabled = state.measuring == null) {
-                    Text(if (devices.size > 1) "Retry sync for all rings" else "Retry sync")
+                    Text(when {
+                        devices.size > 1 -> "Retry sync for all rings"
+                        failed.any { it.sync.initialTimeout } -> "Reconnect and sync"
+                        else -> "Retry sync"
+                    })
                 }
             }
             if (!selected || more) {
